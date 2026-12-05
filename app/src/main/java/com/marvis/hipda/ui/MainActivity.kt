@@ -629,6 +629,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 待回调的存储权限申请（同一时刻只可能有一个下载在等，无需队列） */
+    private var storagePending: ((Boolean) -> Unit)? = null
+
+    private val storageLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val cb = storagePending
+        storagePending = null
+        cb?.invoke(granted)
+    }
+
+    /**
+     * 附件落盘前的存储权限检查。
+     * Android 10 起写 MediaStore 公共 Downloads 不需要任何权限，直接放行；
+     * 更低版本写公共下载目录需要 WRITE_EXTERNAL_STORAGE，这里申请一次并把结果回调给调用方，
+     * 让页面能就地给出「没有存储权限」的提示，而不是等写盘时抛异常。
+     */
+    fun ensureStoragePermission(onResult: (Boolean) -> Unit) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            onResult(true)
+            return
+        }
+        val granted = runCatching {
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (granted) {
+            onResult(true)
+            return
+        }
+        storagePending = onResult
+        val launched = runCatching {
+            storageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }.isSuccess
+        if (!launched) {
+            storagePending = null
+            onResult(false)
+        }
+    }
+
     private fun onSessionReady(name: String) {
         Prefs.cfPassedAt = System.currentTimeMillis()
         Prefs.webSession = true

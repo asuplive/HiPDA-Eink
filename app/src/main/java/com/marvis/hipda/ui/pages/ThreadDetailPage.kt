@@ -9,6 +9,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
 import com.marvis.hipda.data.OfflineStore
 import com.marvis.hipda.data.Prefs
 import com.marvis.hipda.model.Block
@@ -22,6 +23,8 @@ import com.marvis.hipda.ui.Theme
 import com.marvis.hipda.ui.Ui
 import com.marvis.hipda.ui.dpD
 import com.marvis.hipda.util.Async
+import com.marvis.hipda.util.AttachmentDownload
+import com.marvis.hipda.util.AttachmentFile
 import com.marvis.hipda.util.ImageLoader
 
 /** 帖子正文 */
@@ -320,23 +323,67 @@ class ThreadDetailPage(
     }
 
     /**
-     * 长按楼层的菜单：报告 / 回复 / 引用（顺序与站点楼层里的功能按钮一致）。
-     * 第 1 楼（楼主）额外多一项「收藏本帖」——收藏是针对整帖的动作，放在首楼最顺手。
+     * 长按楼层的菜单：收藏本帖（仅首楼）/ 编辑 / 报告 / 回复 / 引用。
+     * 顺序与站点楼层里的功能按钮一致；第 1 楼（楼主）额外多一项「收藏本帖」——收藏是针对整帖的动作。
+     * 「编辑」只在站点给这一层输出了编辑入口时出现（本人帖子或本人有管理编辑权），
+     * 别人的楼层没有入口，菜单保持原样。
      */
     private fun showPostMenu(post: PostItem) {
         val first = post.floor == 1 || post.op
-        val items = if (first) arrayOf("收藏本帖", "报告", "回复", "引用") else arrayOf("报告", "回复", "引用")
+        val items = ArrayList<String>()
+        if (first) items.add("收藏本帖")
+        if (post.canEdit) items.add("编辑")
+        items.add("报告")
+        items.add("回复")
+        items.add("引用")
         android.app.AlertDialog.Builder(host)
             .setTitle("第 " + post.floor + " 楼")
-            .setItems(items) { _, which ->
-                when {
-                    first && which == 0 -> toggleFavorite()
-                    (!first && which == 0) || (first && which == 1) -> openReport(post)
-                    (!first && which == 1) || (first && which == 2) -> startReply(post)
+            .setItems(items.toTypedArray()) { _, which ->
+                when (items[which]) {
+                    "收藏本帖" -> toggleFavorite()
+                    "编辑" -> startEdit(post)
+                    "报告" -> openReport(post)
+                    "回复" -> startReply(post)
                     else -> startQuote(post)
                 }
             }
             .show()
+    }
+
+    /**
+     * 编辑楼层。
+     *
+     * 只有站点在这一层输出了 <a href="post.php?action=edit&fid=..&tid=..&pid=.."> 才会进到这，
+     * 所以地址直接用站点给的真实地址（fid 也从里面来，不用自己拼），只补 pid 供表单定位。
+     * 提交成功后回到本页并强制联网刷新当前页，被改的那层正文立刻更新，不需要重新进帖。
+     */
+    private fun startEdit(post: PostItem) {
+        if (!Prefs.isLoggedIn()) {
+            host.push(LoginPage(host))
+            return
+        }
+        if (post.editUrl.isBlank() || post.pid.isBlank()) {
+            android.app.AlertDialog.Builder(host)
+                .setTitle("编辑")
+                .setMessage("这一层没拿到站点的编辑入口，请下拉刷新帖子后再试。")
+                .setPositiveButton("好", null)
+                .show()
+            return
+        }
+        host.push(
+            PostEditorPage(
+                host = host,
+                fid = "",
+                tid = tid,
+                newThread = false,
+                formUrlOverride = post.editUrl,
+                editPid = post.pid,
+                onPosted = {
+                    host.pop()
+                    load(page, force = true)
+                }
+            )
+        )
     }
 
     /**
@@ -449,6 +496,8 @@ class ThreadDetailPage(
                 is Block.Quote -> sb.append("[quote]").append(b.text.trim()).append("[/quote]\n")
                 is Block.Link -> sb.append(b.text.trim()).append("\n")
                 is Block.Image -> sb.append("[图片]")
+                // 引用/复制时附件至少留个文件名，不能被静默丢掉
+                is Block.Attachment -> sb.append("[附件] ").append(b.name.trim()).append("\n")
             }
         }
         return sb.toString().trim()
@@ -607,6 +656,7 @@ class ThreadDetailPage(
                 tv
             }
             is Block.Image -> imageView(block.url)
+            is Block.Attachment -> attachmentView(block)
         }
     }
 
@@ -712,6 +762,166 @@ class ThreadDetailPage(
             true
         }
         return card
+    }
+
+    /**
+     * 非图片附件行（zip / apk / pdf / txt / rar…）。
+     *
+     * 版式固定为「左边附件信息、右边一个下载按钮」：
+     * 左列上行是文件名，下行是站点标注的大小 / 下载次数，失败时这一行换成人话原因；
+     * 右列是一个独立的「下载」按钮，只有点这个按钮才真的下载，行本身不可点，
+     * 避免浏览正文时误触（图片附件完全不走这里，也不给下载按钮）。
+     *
+     * 按钮就地承担全部状态：下载 → N% → 打开（点开已下好的文件）；失败退回「下载」可重试。
+     * 全程纯灰阶、无动画、不弹系统 Toast。
+     */
+    private fun attachmentView(block: Block.Attachment): View {
+        val row = Ui.row(host)
+        row.background = Ui.card(host, stroke = true, fill = false)
+        row.setPadding(dpD(12f), dpD(9f), dpD(10f), dpD(9f))
+        row.minimumHeight = dpD(64f)
+
+        row.addView(
+            DownloadGlyph(host),
+            LinearLayout.LayoutParams(dpD(22f), dpD(22f)).apply { rightMargin = dpD(10f) }
+        )
+
+        val texts = Ui.column(host)
+        val label = Ui.text(
+            host,
+            block.name.ifBlank { "附件" },
+            Theme.bodySize,
+            Theme.ink,
+            bold = true
+        )
+        Ui.twoLines(label)
+        // 信息行：默认是「1.15 MB · 下载次数: 21」这类站点标注，下载完成变保存位置，失败变原因
+        val meta = Ui.text(host, attachmentMetaLine(block), Theme.smallSize - 2, Theme.muted)
+        Ui.singleLine(meta)
+        texts.addView(label)
+        texts.addView(meta)
+        row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val btn = Ui.text(host, "下载", Theme.bodySize - 1, Theme.ink, bold = true, gravity = Gravity.CENTER)
+        btn.background = Ui.card(host, stroke = true, fill = false)
+        btn.setPadding(dpD(12f), dpD(6f), dpD(12f), dpD(6f))
+        btn.minWidth = dpD(64f)
+        btn.isClickable = true
+        row.addView(
+            btn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dpD(10f) }
+        )
+
+        row.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dpD(5f)
+            bottomMargin = dpD(7f)
+        }
+
+        var busy = false
+        var saved: AttachmentFile? = null
+
+        btn.setOnClickListener {
+            if (busy) return@setOnClickListener
+            val done = saved
+            if (done != null) {
+                // 按钮此时是「打开」：直接调系统打开已下好的文件，不再重复下一份
+                val err = AttachmentDownload.open(host, done)
+                if (err != null) meta.text = err
+                return@setOnClickListener
+            }
+            busy = true
+            btn.isClickable = false
+            btn.text = "0%"
+            // 低版本写公共下载目录要先拿存储权限；高版本 MediaStore 不需要，回调直接放行
+            host.ensureStoragePermission { granted ->
+                if (!granted) {
+                    busy = false
+                    btn.isClickable = true
+                    btn.text = "下载"
+                    meta.text = "没有存储权限，无法保存到下载目录"
+                } else {
+                    startAttachmentDownload(block, btn, meta) { file ->
+                        busy = false
+                        saved = file
+                    }
+                }
+            }
+        }
+        return row
+    }
+
+    /** 附件信息行文案：站点有标注就照抄（大小 / 下载次数），没有就给个中性说明 */
+    private fun attachmentMetaLine(block: Block.Attachment): String {
+        val meta = block.size.trim()
+        return if (meta.isBlank()) "帖子附件" else meta
+    }
+
+    /**
+     * 真正发起下载。整包流式写盘（不整包进内存），失败由 AttachmentDownload 内部重试一次。
+     * 状态全部落在按钮文字上，进度在后台线程回调、跨线程回主线程改一行文字即可。
+     */
+    private fun startAttachmentDownload(
+        block: Block.Attachment,
+        btn: TextView,
+        meta: TextView,
+        onFinished: (AttachmentFile?) -> Unit
+    ) {
+        btn.text = "下载中"
+        Async.run(
+            work = {
+                AttachmentDownload.download(
+                    context = host,
+                    url = block.url,
+                    referer = HiUrls.threadReferer(tid),
+                    fileName = block.name
+                ) { pct ->
+                    Async.post {
+                        btn.text = if (pct in 0..100) pct.toString() + "%" else "下载中"
+                    }
+                }
+            },
+            onSuccess = { file ->
+                val sizeText = AttachmentDownload.humanSize(file.size)
+                btn.text = "打开"
+                btn.isClickable = true
+                meta.text = "已保存到 " + file.where + "（" + file.displayName +
+                    (if (sizeText.isBlank()) "" else "，" + sizeText) + "）"
+                onFinished(file)
+            },
+            onError = { t ->
+                btn.text = "下载"
+                btn.isClickable = true
+                meta.text = "下载失败：" + friendlyDownloadError(t) + "　·　可再点下载重试"
+                onFinished(null)
+            }
+        )
+    }
+
+    /** 把异常翻成人话：用户看不懂 SocketTimeoutException，只需要知道该干什么 */
+    private fun friendlyDownloadError(t: Throwable): String {
+        val msg = t.message.orEmpty()
+        return when {
+            t is com.marvis.hipda.util.StoragePermissionException ->
+                "没有存储权限，请在系统设置里允许本应用写入存储"
+            msg.contains("Cloudflare", ignoreCase = true) ->
+                "站点要求验证，先返回列表刷新一次再试"
+            msg.contains("登录", ignoreCase = true) -> msg
+            msg.contains("中断", ignoreCase = true) -> "网络中断，文件没下完"
+            msg.contains("timeout", ignoreCase = true) ||
+                msg.contains("timed out", ignoreCase = true) ||
+                msg.contains("超时") -> "网络超时"
+            msg.contains("Unable to resolve host", ignoreCase = true) ->
+                "网络不可用或域名解析失败"
+            msg.contains("403") || msg.contains("401") ->
+                "站点拒绝下载，可能登录已失效，请重新登录后再试"
+            msg.contains("404") -> "附件已不存在"
+            msg.isBlank() -> "未知错误"
+            else -> msg.take(40)
+        }
     }
 
     private fun buildImageView(url: String): ImageView {

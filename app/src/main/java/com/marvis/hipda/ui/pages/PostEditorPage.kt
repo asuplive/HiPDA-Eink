@@ -16,10 +16,16 @@ import com.marvis.hipda.ui.dpD
 import com.marvis.hipda.util.Async
 
 /**
- * 发新帖 / 回帖编辑器（原生）。
+ * 发新帖 / 回帖 / 编辑楼层 编辑器（原生）。
  *
  * 站点防伪是 formhash + posttime，二者每次提交都要重新取，所以进入页面先抓一次表单页；
  * 提交时把表单里的全部隐藏域原样带回（漏一个就会被判「无权发帖」）。
+ *
+ * 编辑模式和发帖的区别（均已按站点真实页面实测）：
+ *   - 表单地址换成 post.php?action=edit&fid=..&tid=..&pid=..，标题预填站点原标题，
+ *     正文预填 textarea 的**原始内容**（BBCode / HTML 源码，不 trim、不转义）；
+ *   - 提交按钮字段是 editsubmit（发帖是 topicsubmit / replysubmit）；
+ *   - 成功后站点会跳回 viewthread.php，页面回调里刷新当前页楼层。
  */
 class PostEditorPage(
     host: MainActivity,
@@ -31,15 +37,32 @@ class PostEditorPage(
     private val formUrlOverride: String = "",
     /** 正文初始内容（表单本身没有预填时使用） */
     private val initialMessage: String = "",
+    /** 非空表示「编辑该楼层」：值是站点的 pid，编辑表单按 pid 定位 */
+    private val editPid: String = "",
     /** 提交成功后回到哪个页面（一般是帖子详情页） */
     private val onPosted: (() -> Unit)? = null
 ) : ScrollPage(host) {
 
-    override val title: String get() = if (newThread) "发新帖" else "回复"
+    private val isEdit: Boolean get() = editPid.isNotBlank()
+
+    /** 标题输入框在发新帖与编辑时都要显示 */
+    private val showSubject: Boolean get() = newThread || isEdit
+
+    override val title: String
+        get() = when {
+            isEdit -> "编辑"
+            newThread -> "发新帖"
+            else -> "回复"
+        }
 
     private var spec: FormSpec? = null
     private var submitting = false
-    private var statusText: String = "正在读取发帖参数…"
+
+    /** 进页面时的标题与正文，用于判断「有没有改动过」——编辑页本来就带原文，不能一按返回就报丢草稿 */
+    private var initialBody: String = ""
+    private var initialSubject: String = ""
+
+    private var statusText: String = if (editPid.isNotBlank()) "正在读取编辑参数…" else "正在读取发帖参数…"
 
     private val subjectInput: EditText by lazy { input("标题", singleLine = true) }
     private val messageInput: EditText by lazy { input("内容", singleLine = false) }
@@ -55,6 +78,7 @@ class PostEditorPage(
     }
 
     private fun formUrl(): String = when {
+        isEdit -> formUrlOverride.ifBlank { HiUrls.editForm(fid, tid, editPid) }
         !newThread && formUrlOverride.isNotBlank() -> formUrlOverride
         newThread -> HiUrls.newThreadForm(fid)
         else -> HiUrls.replyForm(fid, tid)
@@ -69,25 +93,46 @@ class PostEditorPage(
                     work = { HiApi.formSpecFromHtml(html, url) },
                     onSuccess = { s ->
                         spec = s
-                        statusText = if (s.error.isNotBlank()) s.error else ""
-                        if (newThread && subjectInput.text.isBlank()) {
-                            subjectInput.setText(replySubject)
+                        statusText = when {
+                            s.error.isNotBlank() -> s.error
+                            isEdit -> "正文已按站点原始内容回填（含 BBCode / HTML 标记），提交时原样送回。"
+                            else -> ""
                         }
-                        // 预填优先级：调用方本地拼好的内容（引用块 / 楼层落款）> 站点 textarea 预填
+                        if (showSubject && subjectInput.text.isBlank()) {
+                            subjectInput.setText(if (isEdit) s.subject else replySubject)
+                        }
+                        // 预填优先级：调用方本地拼好的内容（引用块 / 楼层落款）> 站点 textarea 预填。
+                        // 编辑模式必须用 messageRaw —— 站点里存的是 BBCode/HTML 源码，
+                        // trim 掉首尾空白再提交就会把原排版改坏。
                         if (messageInput.text.isBlank()) {
-                            val prefill = initialMessage.ifBlank { if (newThread) "" else s.messageText }
+                            val prefill = when {
+                                initialMessage.isNotBlank() -> initialMessage
+                                isEdit -> s.messageRaw
+                                newThread -> ""
+                                else -> s.messageText
+                            }
                             if (prefill.isNotBlank()) messageInput.setText(prefill)
                         }
+                        initialBody = messageInput.text?.toString().orEmpty()
+                        initialSubject = subjectInput.text?.toString().orEmpty()
                         render()
                     },
                     onError = { t ->
-                        statusText = "读取发帖参数失败：" + (t.message ?: "网络异常")
+                        statusText = if (isEdit) {
+                            "读取编辑参数失败：" + (t.message ?: "网络异常")
+                        } else {
+                            "读取发帖参数失败：" + (t.message ?: "网络异常")
+                        }
                         render()
                     }
                 )
             },
             onFail = { t ->
-                statusText = "读取发帖参数失败：" + (t.message ?: "网络异常")
+                statusText = if (isEdit) {
+                    "读取编辑参数失败：" + (t.message ?: "网络异常")
+                } else {
+                    "读取发帖参数失败：" + (t.message ?: "网络异常")
+                }
                 render()
             }
         )
@@ -97,7 +142,7 @@ class PostEditorPage(
         clearBody()
         val s = spec
 
-        if (newThread) {
+        if (showSubject) {
             body.addView(label("标题"))
             body.addView(subjectInput)
         } else if (replySubject.isNotBlank()) {
@@ -142,7 +187,12 @@ class PostEditorPage(
         body.addView(statusView)
 
         val submit = Ui.text(
-            host, if (newThread) "发表新帖" else "发表回复",
+            host,
+            when {
+                isEdit -> "保存修改"
+                newThread -> "发表新帖"
+                else -> "发表回复"
+            },
             Theme.bodySize, Theme.paper, bold = true, gravity = Gravity.CENTER
         )
         submit.setPadding(0, dpD(12f), 0, dpD(12f))
@@ -155,11 +205,13 @@ class PostEditorPage(
         lp.topMargin = dpD(12f)
         body.addView(submit, lp)
 
-        val tip = Ui.text(
-            host,
-            "支持站点原有 Discuz 代码（如图片 [img] 标签），纯文本即可。",
-            Theme.smallSize - 1, Theme.muted
-        )
+        val tipText = if (isEdit) {
+            "正文是站点里的原始内容（含 [img] / [quote] 等代码），要保留格式就别删这些标记；" +
+                "改完点「保存修改」，站点接受后会回到帖子并刷新这一页。"
+        } else {
+            "支持站点原有 Discuz 代码（如图片 [img] 标签），纯文本即可。"
+        }
+        val tip = Ui.text(host, tipText, Theme.smallSize - 1, Theme.muted)
         tip.setPadding(0, dpD(8f), 0, 0)
         body.addView(tip)
         chrome()
@@ -168,7 +220,7 @@ class PostEditorPage(
     private fun submit() {
         if (submitting) return
         val s = spec ?: run {
-            statusText = "发帖参数还没取到，请稍后重试。"
+            statusText = if (isEdit) "编辑参数还没取到，请稍后重试。" else "发帖参数还没取到，请稍后重试。"
             render()
             return
         }
@@ -177,9 +229,10 @@ class PostEditorPage(
             render()
             return
         }
-        val subject = if (newThread) subjectInput.text.toString().trim() else replySubject
-        val message = messageInput.text.toString().trim()
-        if (newThread && subject.isBlank()) {
+        val subject = if (showSubject) subjectInput.text.toString().trim() else replySubject
+        // 编辑时正文原样提交：站点存的是 BBCode/HTML 源码，trim 掉首尾空白会改掉原排版
+        val message = if (isEdit) messageInput.text.toString() else messageInput.text.toString().trim()
+        if (showSubject && subject.isBlank()) {
             statusText = "标题不能为空。"
             render()
             return
@@ -196,15 +249,18 @@ class PostEditorPage(
             return
         }
         submitting = true
-        statusText = "正在提交…"
+        statusText = if (isEdit) "正在保存…" else "正在提交…"
         render()
         Async.run(
-            work = { HiApi.submitPost(s, subject, message, categoryId) },
+            work = {
+                if (isEdit) HiApi.submitEdit(s, subject, message)
+                else HiApi.submitPost(s, subject, message, categoryId)
+            },
             onSuccess = { result ->
                 submitting = false
                 statusText = result.message
                 if (result.ok) {
-                    messageInput.setText("")
+                    if (!isEdit) messageInput.setText("")
                     val back = onPosted
                     if (back != null) back() else {
                         // 发新帖成功后没有现成详情页可回，退回到上一页让用户自己刷新
@@ -216,7 +272,11 @@ class PostEditorPage(
             },
             onError = { t ->
                 submitting = false
-                statusText = "提交失败：" + (t.message ?: "网络异常")
+                statusText = if (isEdit) {
+                    "保存失败：" + (t.message ?: "网络异常")
+                } else {
+                    "提交失败：" + (t.message ?: "网络异常")
+                }
                 render()
             }
         )
@@ -253,10 +313,12 @@ class PostEditorPage(
     }
 
     override fun onBack(): Boolean {
-        // 输入过内容就二次确认，避免误触返回丢草稿
-        val typed = messageInput.text?.toString().orEmpty().isNotBlank() ||
-            (newThread && subjectInput.text?.toString().orEmpty().isNotBlank())
-        if (!typed) return false
+        // 改动过内容才二次确认，避免误触返回丢草稿。
+        // 编辑页一进来就带着原文，所以要和进入时的快照比，不能只看「非空」。
+        val bodyNow = messageInput.text?.toString().orEmpty()
+        val subjectNow = subjectInput.text?.toString().orEmpty()
+        val changed = bodyNow != initialBody || (showSubject && subjectNow != initialSubject)
+        if (!changed) return false
         confirmDiscard()
         return true
     }

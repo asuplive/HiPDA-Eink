@@ -401,5 +401,24 @@ class FeedListPage(
             tidFromPid = true,
             emptyHint = "没有搜到「" + keyword + "」相关的帖子。"
         )
+
+        /**
+         * 高级搜索结果页：直接吃高级搜索页拼好的第一页 URL，分页沿用 HiUrls.page(url, n)，
+         * 其余列表渲染、续翻、去重、错误页全部复用本页逻辑。
+         *
+         * @param summary 条件摘要，放在标题下方用来说明这次搜的是什么
+         * @param firstPageUrl 高级搜索构造出的第一页地址（含 srchfid[] 等全部参数）
+         */
+        fun advancedSearch(host: MainActivity, summary: String, firstPageUrl: String) = FeedListPage(
+            host,
+            "高级搜索",
+            { p -> HiUrls.page(firstPageUrl, p) },
+            tidFromPid = true,
+            emptyHint = if (summary.isBlank()) {
+                "没有搜到符合条件的帖子。"
+            } else {
+                "没有搜到符合条件的帖子（" + summary + "）。"
+            }
+        )
     }
 }

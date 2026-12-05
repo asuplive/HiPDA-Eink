@@ -166,7 +166,8 @@ class MenuPage(host: MainActivity) : ScrollPage(host) {
         body.addView(item("我的帖子", "") { host.push(FeedListPage.myThreads(host)) })
         body.addView(item("我的回复", "") { host.push(FeedListPage.myReplies(host)) })
         body.addView(item("我的收藏", "") { host.push(FeedListPage.myFavorites(host)) })
-        body.addView(item("搜索", "") { askSearch() })
+        body.addView(item("搜索", "按标题") { askSearch() })
+        body.addView(item("高级搜索", "作者 · 版块 · 时间") { host.push(AdvancedSearchPage(host)) })
 
         body.addView(sectionLabel("发帖"))
         body.addView(item("发表新帖", "") { chooseBoard() })

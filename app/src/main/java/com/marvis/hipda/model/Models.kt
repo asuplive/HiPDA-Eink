@@ -40,6 +40,22 @@ sealed class Block {
     data class Quote(val text: String) : Block()
     data class Link(val text: String, val url: String) : Block()
     data class Image(val url: String) : Block()
+
+    /**
+     * 非图片附件（zip / apk / pdf / txt / rar 等）。
+     * 旧实现只把附件名拼成一行灰字，把 `attachment.php?aid=xxx` 的直链整块丢掉，
+     * 于是正文里看得见文件名、却没有任何可点的下载入口。
+     * 这里把「直链 + 文件名 + 站点标注的大小」一并带出来，交给详情页渲染成可点击的下载行。
+     *
+     * @param name 站点显示的文件名（已去掉「(1.15 MB, 下载次数: 21)」这类尾巴）
+     * @param url  下载直链，绝对地址，形如 https://…/forum/attachment.php?aid=xxxx
+     * @param size 站点标注的大小原文，如「1.15 MB」；站点没写就是空串
+     */
+    data class Attachment(
+        val name: String,
+        val url: String,
+        val size: String = ""
+    ) : Block()
 }
 
 /** 楼层 */
@@ -56,8 +72,19 @@ data class PostItem(
     val postCount: String = "",
     val credits: String = "",
     val regTime: String = "",
-    val signature: String = ""
-)
+    val signature: String = "",
+    /** 站点真实 pid：编辑表单按 pid 定位楼层，缺省时退回 [postId] */
+    val pid: String = "",
+    /**
+     * 站点在该楼层输出的编辑入口地址（post.php?action=edit&fid=..&tid=..&pid=..）。
+     * Discuz 只在「本人楼层或有管理编辑权」时才输出这个链接，所以它就是权限的唯一依据；
+     * 空串表示这层不可编辑，长按菜单里不出现「编辑」。
+     */
+    val editUrl: String = ""
+) {
+    /** 是否可编辑：只看站点有没有给编辑入口，不拿作者 uid 猜 */
+    val canEdit: Boolean get() = editUrl.isNotBlank()
+}
 
 data class PostPage(
     val tid: String,
@@ -147,12 +174,25 @@ data class FormSpec(
     /** 表单里的全部隐藏域（formhash / posttime / wysiwyg / notice* 等），提交时原样带回 */
     val hidden: Map<String, String> = emptyMap(),
     /** textarea[name=message] 的预填内容：引用回复时站点会把被引用楼层塞在这里 */
-    val messageText: String = ""
+    val messageText: String = "",
+    /**
+     * textarea 的原始内容（不做 trim）。编辑已有楼层时必须用它回填：
+     * 站点里存的是 BBCode / HTML 源码，首尾换行、缩进都是格式的一部分，
+     * 按 [messageText] 去掉空白再提交会把排版改坏。
+     */
+    val messageRaw: String = ""
 ) {
     /** 表单地址里带 action=newthread 就是发新帖，否则是回帖 */
     val isNewThread: Boolean
         get() = action.contains("action=newthread") ||
             (tid.isBlank() && hint.contains("newthread"))
+
+    /**
+     * 编辑表单：站点编辑页 action 是 post.php?action=edit&extra=&editsubmit=yes&mod=（实测），
+     * 提交按钮也是 name=editsubmit value=true，所以按 action 里有没有 action=edit 判定即可。
+     */
+    val isEdit: Boolean
+        get() = action.contains("action=edit") || hint.contains("action=edit")
 
     /** 表单来源地址，用于判定发帖/回帖 */
     var hint: String = ""

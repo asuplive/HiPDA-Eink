@@ -244,6 +244,11 @@ object OfflineStore {
         for (post in p.posts) {
             val po = JSONObject()
             po.put("pid", post.postId)
+            // 新增两个键：真实楼层 pid 与站点给的编辑入口。
+            // "pid" 这个键历史上存的是 postId，不能挪用，所以另起 postPid / editUrl，
+            // 老离线包没有这两个键，读的时候按空处理即可，不会读崩。
+            po.put("postPid", post.pid)
+            po.put("editUrl", post.editUrl)
             po.put("floor", post.floor)
             po.put("author", post.author)
             po.put("uid", post.uid)
@@ -262,6 +267,14 @@ object OfflineStore {
                     is Block.Quote -> { bo.put("t", "quote"); bo.put("v", b.text) }
                     is Block.Link -> { bo.put("t", "link"); bo.put("v", b.text); bo.put("u", b.url) }
                     is Block.Image -> { bo.put("t", "image"); bo.put("v", b.url) }
+                    // 附件只多记一个类型标记，不改动原有 text/quote/link/image 的写法，
+                    // 老的离线包照旧能读，新的离线包也不会丢附件入口
+                    is Block.Attachment -> {
+                        bo.put("t", "attach")
+                        bo.put("v", b.name)
+                        bo.put("u", b.url)
+                        bo.put("s", b.size)
+                    }
                 }
                 blocks.put(bo)
             }
@@ -287,6 +300,13 @@ object OfflineStore {
                     "quote" -> blocks.add(Block.Quote(bo.optString("v")))
                     "link" -> blocks.add(Block.Link(bo.optString("v"), bo.optString("u")))
                     "image" -> blocks.add(Block.Image(bo.optString("v")))
+                    "attach" -> blocks.add(
+                        Block.Attachment(
+                            name = bo.optString("v"),
+                            url = bo.optString("u"),
+                            size = bo.optString("s")
+                        )
+                    )
                 }
             }
             posts.add(
@@ -302,7 +322,11 @@ object OfflineStore {
                     postCount = po.optString("postCount"),
                     credits = po.optString("credits"),
                     regTime = po.optString("regTime"),
-                    signature = po.optString("signature")
+                    signature = po.optString("signature"),
+                    // 真实 pid 优先用新键；老离线包没有 postPid，退回 pid 键（存的是 postId），
+                    // 这样旧缓存读出来照样有值，只是没有编辑入口
+                    pid = po.optString("postPid").ifBlank { po.optString("pid") },
+                    editUrl = po.optString("editUrl")
                 )
             )
         }

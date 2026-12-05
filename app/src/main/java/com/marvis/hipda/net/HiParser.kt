@@ -423,7 +423,11 @@ object HiParser {
         }
         hidden["wysiwyg"] = "0"
         // 引用回复时站点把被引用楼层的内容预填在 textarea 里，带出来才能原样显示
-        val messageText = form.select("textarea[name=message]").firstOrNull()?.text()?.trim().orEmpty()
+        val messageEl = form.select("textarea[name=message]").firstOrNull()
+        val messageText = messageEl?.text()?.trim().orEmpty()
+        // 编辑页必须拿原始内容（不 trim）：站点 textarea 里是帖子的 BBCode/HTML 源码，
+        // 首尾的换行与缩进是格式的一部分，trim 后原样提交会把排版改坏
+        val messageRaw = messageEl?.text().orEmpty()
         return FormSpec(
             action = action,
             formhash = formhash,
@@ -433,7 +437,8 @@ object HiParser {
             subject = subject,
             categories = categories,
             hidden = hidden,
-            messageText = messageText
+            messageText = messageText,
+            messageRaw = messageRaw
         ).apply { hint = url }
     }
 
@@ -548,6 +553,38 @@ object HiParser {
                 ?.let { Regex("[?&]uid=(\\d+)").find(it.attr("href"))?.groupValues?.get(1) }.orEmpty()
         }
         return name to uid
+    }
+
+    /**
+     * 判定「编辑楼层」的提交结果。
+     *
+     * 实测站点行为（tid=3126802 / pid=66344040）：
+     *   成功 → 200 并 302 回 viewthread.php?tid=..&page=1&extra=#pid..，
+     *          页面里有 div#postlist 与 td.t_msgfont[id=postmessage_xxx]，没有 alert_error；
+     *   失败 → 停在 post.php?action=edit 的编辑表单上，并带 alert_error
+     *          （例如「对不起，您的标题超过 80 个字符，请返回修改标题长度。」）。
+     * 失败文案不一定命中「抱歉 / 无权」这类关键词，所以这里只要看到 alert_error 就直接报原文，
+     * 不能因为 HTTP 200 就当编辑成功。
+     */
+    fun parseEditResult(html: String): com.marvis.hipda.model.PostResult {
+        val doc = Jsoup.parse(html)
+        // 空提示框（Discuz 会在页面上留一个空的 alert_info 容器）不算错误，逐项过滤空文本
+        val alertText = doc.select("div.alert_error, div#messagetext, div.alert_info, div.posterror")
+            .map { it.text().trim() }
+            .filter { it.isNotEmpty() && it != "[]" }
+            .joinToString(" ")
+            .trim()
+        val stillForm = doc.select("form#postform textarea[name=message]").isNotEmpty()
+        val backToThread = doc.select("div#postlist").isNotEmpty() ||
+            doc.select("td.t_msgfont[id^=postmessage_]").isNotEmpty() ||
+            html.contains("post_edit_succeed")
+        if (alertText.isNotBlank() && !backToThread) return com.marvis.hipda.model.PostResult(false, alertText.take(300))
+        if (alertText.isNotBlank() && stillForm) return com.marvis.hipda.model.PostResult(false, alertText.take(300))
+        if (backToThread) return com.marvis.hipda.model.PostResult(true, "已保存")
+        if (stillForm) {
+            return com.marvis.hipda.model.PostResult(false, "站点没有接受这次修改，请检查标题与内容后重试")
+        }
+        return com.marvis.hipda.model.PostResult(false, "提交后未确认成功，请到帖子里确认")
     }
 
     /** 提交后判断成败：Discuz 成功页含 *_succeed，失败页含 alert_error 与提示语 */
@@ -675,6 +712,22 @@ object HiParser {
             val signature = postEl.select("td.postcontent div.signatures, td.postcontent div.signature")
                 .firstOrNull()?.text()?.trim().orEmpty()
 
+            // 编辑权限：只认站点自己给的编辑入口。实测同一帖 47 层里，只有当层作者是登录用户本人
+            // （或有管理编辑权）时，楼层内才出现 <a href="post.php?action=edit&fid=2&tid=..&pid=..&page=1">编辑</a>；
+            // 别人的楼层一个都没有。所以不拿 uid 猜，能抓到链接才允许长按出「编辑」。
+            val editHref = postEl.select("a[href*='action=edit']").toList()
+                .map { it.attr("href").trim() }
+                .firstOrNull { it.contains("post.php") && it.contains("pid=") }
+                .orEmpty()
+            val editUrl = when {
+                editHref.isBlank() -> ""
+                editHref.startsWith("http") -> editHref
+                else -> HiHttp.absolute(editHref)
+            }
+            // 编辑表单按 pid 定位，直接从编辑链接里取最准；取不到才退回 post_x 的后缀
+            val realPid = Regex("[?&]pid=(\\d+)").find(editUrl)?.groupValues?.get(1)
+                ?: postId.takeIf { it.isNotBlank() } ?: ""
+
             posts.add(
                 PostItem(
                     postId = postId,
@@ -688,7 +741,9 @@ object HiParser {
                     postCount = postCount,
                     credits = credits,
                     regTime = regTime,
-                    signature = signature
+                    signature = signature,
+                    pid = realPid,
+                    editUrl = editUrl
                 )
             )
         }
@@ -765,14 +820,18 @@ object HiParser {
                             if (imgs.isNotEmpty()) {
                                 for (u in imgs) out.add(Block.Image(u))
                             } else {
-                                val href = node.attr("href")
-                                val pic = attachmentImageUrl(href) ?: attachmentImageUrl(node.select("a[href]").firstOrNull()?.attr("href") ?: "")
-                                if (pic != null) {
-                                    out.add(Block.Image(pic))
-                                } else if (href.contains("attachment") ||
-                                    href.contains(".jpg") || href.contains(".png") || href.contains(".gif")
-                                ) {
-                                    out.add(Block.Text("[附件] " + node.text().trim().take(120)))
+                                // 非图片附件：旧实现只留下一行「[附件] 文件名」，
+                                // attachment.php?aid=xxx 的直链被整块丢掉 → 看得见、点不动。
+                                // 现在逐个附件生成 Block.Attachment（直链 + 文件名 + 大小），详情页渲染成可点的下载行。
+                                // toList() 是必须的：jsoup 的 Elements.filter(NodeFilter) 是成员方法，
+                                // 会盖掉 Kotlin 的 Iterable.filter 扩展，不转一次编译不过
+                                val anchors = node.select("a[href]").toList()
+                                    .filter { isAttachmentHref(it.attr("href")) }
+                                if (node.attr("href").isBlank() && anchors.isNotEmpty()) {
+                                    // 一个包装节点（div.attachments）里挂着多个附件链接
+                                    for (a in anchors) emitAttachment(out, a)
+                                } else {
+                                    emitAttachment(out, node)
                                 }
                             }
                         }
@@ -784,7 +843,11 @@ object HiParser {
                             } else {
                                 val href = node.attr("href")
                                 val text = node.text().trim()
-                                if (href.startsWith("http") && text.startsWith("http")) {
+                                if (isAttachmentHref(href) && attachmentImageUrl(href) == null) {
+                                    // 没带 class="attach" 的裸附件链接（部分模板如此）：同样要给下载入口
+                                    flush()
+                                    emitAttachment(out, node)
+                                } else if (href.startsWith("http") && text.startsWith("http")) {
                                     flush()
                                     out.add(Block.Link(text, href))
                                 } else if (text.isNotBlank()) {
@@ -879,17 +942,95 @@ object HiParser {
         return HiHttp.absolute(src)
     }
 
-    /** 附件下载链接若能确定是图片，就返回它的图片地址，交给正文当图渲染 */
+    // ────────────────────────────────────────────────────────────────
+    // 附件（非图片）解析：站点给的是 attachment.php?aid=xxx 这样的直链，
+    // 显示文字则是「文件名 (1.15 MB, 下载次数: 21)」。这里把两者拆开带进模型。
+    // ────────────────────────────────────────────────────────────────
+
+    /** 是否为附件下载地址（Discuz 7.2 是 attachment.php?aid=，X 系列是 forum.php?mod=attachment） */
+    private fun isAttachmentHref(href: String): Boolean {
+        if (href.isBlank()) return false
+        val lower = href.lowercase()
+        return lower.contains("attachment.php") ||
+            lower.contains("mod=attachment") ||
+            lower.contains("/attachments/")
+    }
+
+    /**
+     * 从一个附件节点产出 Block：
+     * 能判定是图片 → Block.Image（沿用原有收图逻辑），否则 → Block.Attachment（可点击下载行）。
+     * 节点自身没有 href 时（div 包装、<a> 在子节点里），往子节点里找一个附件链接。
+     */
+    private fun emitAttachment(out: MutableList<Block>, node: Element) {
+        val href = node.attr("href").takeIf { isAttachmentHref(it) }
+            ?: node.select("a[href]").map { it.attr("href") }.firstOrNull { isAttachmentHref(it) }
+            ?: ""
+        val pic = attachmentImageUrl(href)
+        if (pic != null) {
+            out.add(Block.Image(pic))
+            return
+        }
+        val url = if (href.isBlank()) "" else HiHttp.absolute(href)
+        val (name, size) = attachmentNameAndSize(node.text(), href)
+        if (url.isNotBlank()) {
+            out.add(Block.Attachment(name = name, url = url, size = size))
+        } else if (name.isNotBlank()) {
+            // 连附件地址都没有（站点只给了个占位文字）：保留一行说明，至少不静默丢掉
+            out.add(Block.Text("[附件] " + name))
+        }
+    }
+
+    /**
+     * 从附件节点的文字里拆出「文件名 + 站点标注」。
+     * 站点原文形如：`xxx.zip (1.15 MB, 下载次数: 21)`，括号内按逗号切分的片段
+     * 全部保留下来拼成信息行（大小在前、下载次数在后），取不到就让 size 留空。
+     * 文件名兜底顺序：文字 → 链接里的真实文件名 → 「附件」。
+     */
+    private fun attachmentNameAndSize(text: String, href: String): Pair<String, String> {
+        val raw = text.replace('\u00a0', ' ').replace('\n', ' ').trim()
+        var name = raw
+        var size = ""
+        val paren = Regex("\\(([^)]{0,60})\\)").find(raw)
+        if (paren != null) {
+            val inner = paren.groupValues[1]
+            val parts = inner.split(',', '，', ';', '；').map { it.trim() }.filter { it.isNotBlank() }
+            // 括号里通常同时有「大小」和「下载次数」，两个都留着给详情页的信息行展示，
+            // 以前只取容量、把下载次数丢掉，信息行就只剩一个干巴巴的数字
+            size = parts.joinToString(" · ")
+            name = (raw.removeRange(paren.range)).trim()
+        }
+        name = name.trim().trimEnd(':', '：').trim()
+        if (name.isBlank()) name = fileNameOf(href)
+        if (name.isBlank()) name = "附件"
+        return name to size
+    }
+
+    /** 从附件地址里取文件名；attachment.php?aid=xxx 这种取不到有意义的名字，返回空串 */
+    private fun fileNameOf(href: String): String {
+        if (href.isBlank()) return ""
+        val tail = href.substringAfterLast('/').substringBefore('?').trim()
+        val lower = tail.lowercase()
+        if (lower.isBlank() || lower.contains("attachment.php") || lower.contains("attachment.")) return ""
+        if (!lower.contains('.')) return ""
+        return runCatching { java.net.URLDecoder.decode(tail, "UTF-8") }.getOrDefault(tail)
+    }
+
+    /**
+     * 附件下载链接若能确定是图片，就返回它的图片地址，交给正文当图渲染。
+     *
+     * 只认「地址末尾能看出图片扩展名」的情况：
+     * `attachment.php?aid=xxx` 这种看起来有附件、实为 zip/apk/pdf 的下载直链一律返回 null，
+     * 否则非图片附件会被错当成图片塞进正文，结果就是「图片全变成破图、附件依然点不动」。
+     * 真正的图片附件在上一层已经靠 <img> 子节点收走了，不依赖这里。
+     */
     private fun attachmentImageUrl(href: String): String? {
         if (href.isBlank()) return null
         val lower = href.lowercase()
         if (!lower.contains("attachment.php") && !lower.contains("attachments/")) return null
         val name = href.substringAfterLast("/").substringBefore("?").lowercase()
-        if (!name.contains("attachment.php")) {
-            val pic = name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") ||
-                name.endsWith(".gif") || name.endsWith(".webp") || name.endsWith(".bmp")
-            if (!pic) return null
-        }
+        val pic = name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") ||
+            name.endsWith(".gif") || name.endsWith(".webp") || name.endsWith(".bmp")
+        if (!pic) return null
         return HiHttp.absolute(href)
     }
 }

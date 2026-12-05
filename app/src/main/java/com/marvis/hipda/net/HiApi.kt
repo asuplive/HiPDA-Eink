@@ -381,6 +381,51 @@ object HiApi {
         }
     }
 
+    /** 抓楼层编辑表单页（post.php?action=edit&fid=..&tid=..&pid=..） */
+    fun editSpec(url: String): com.marvis.hipda.model.FormSpec {
+        val r = HiHttp.get(url, HiUrls.baseUrl)
+        return HiParser.parseFormSpec(Jsoup.parse(r.body, r.url), r.url)
+    }
+
+    fun editSpecFromHtml(html: String, url: String) =
+        HiParser.parseFormSpec(Jsoup.parse(html, url), url)
+
+    /**
+     * 提交楼层编辑。
+     *
+     * 站点实况（实测 post.php?action=edit）：
+     *   action = post.php?action=edit&extra=&editsubmit=yes&mod=
+     *   hidden  = formhash / posttime / wysiwyg / fid / tid / pid / page / iconid 等
+     *   提交按钮 = name=editsubmit value=true，标题 input[name=subject]，正文 textarea[name=message]
+     * 做法与发帖一致：整表隐藏域原样带回，只覆盖 subject / message，并显式补上 editsubmit。
+     */
+    fun submitEdit(
+        spec: com.marvis.hipda.model.FormSpec,
+        subject: String,
+        message: String
+    ): com.marvis.hipda.model.PostResult {
+        if (spec.formhash.isBlank()) return com.marvis.hipda.model.PostResult(false, "没取到 formhash，请重试")
+        if (message.isBlank()) return com.marvis.hipda.model.PostResult(false, "内容不能为空")
+        val fields = LinkedHashMap<String, String>(spec.hidden)
+        fields["formhash"] = spec.formhash
+        if (spec.posttime.isNotBlank()) fields["posttime"] = spec.posttime
+        fields["wysiwyg"] = "0"
+        if (subject.isNotBlank()) fields["subject"] = subject
+        fields["message"] = message
+        fields["usesig"] = "1"
+        fields["editsubmit"] = "true"
+        val action = spec.action.ifBlank { spec.hint }
+        if (action.isBlank()) return com.marvis.hipda.model.PostResult(false, "编辑表单地址缺失，请重试")
+        return try {
+            val resp = HiHttp.post(action, fields, HiUrls.baseUrl)
+            // 楼层正文变了，帖子页与离线包都不能再给旧内容
+            HiHttp.clearPageCache()
+            HiParser.parseEditResult(resp.body)
+        } catch (e: Exception) {
+            com.marvis.hipda.model.PostResult(false, "提交失败：" + (e.message ?: "网络异常"))
+        }
+    }
+
     /** 抓报告表单页 */
     fun reportSpec(url: String): com.marvis.hipda.model.ReportSpec {
         val r = HiHttp.get(url, HiUrls.baseUrl)
@@ -581,7 +626,22 @@ object HiApi {
      * 站点链路（已实测会话页 form#pmform）：POST 到
      * pm.php?action=send&uid=<对方uid>&pmsubmit=yes&infloat=yes，
      * 必带 formhash / handlekey=pmreply / lastdaterange / message，收件人由 uid 承载。
-     * infloat=yes 时服务端返回 JS 片段，成功标志是 pm_send_succeed 与 appendpmnode。
+     *
+     * <p>成功/失败的判定依据来自 2026-12 对真实 pm.php 响应的抓取核对：</p>
+     * <ul>
+     *   <li>发送成功：HTTP 200 + XML/CDATA，CDATA 里就是新插入的那条消息节点
+     *       <code>&lt;li id="pm_10431074" class="s_clear self"&gt;…&lt;div class="summary"&gt;消息正文&lt;/div&gt;</code>，
+     *       全篇没有 ajaxerror / alert_error / messagehandle_pmreply，也<b>不会</b>出现
+     *       pm_send_succeed、appendpmnode —— 那两个只在会话页模板 JS 里，POST 响应里没有。</li>
+     *   <li>发送失败：站点回调 <code>messagehandle_pmreply('0', '原因')</code>，
+     *       整页模式还带 <code>class="alert_error"</code>；给自己发消息时返回
+     *       「您不能给自己发消息，请返回修改。」。</li>
+     * </ul>
+     *
+     * <p>所以老代码只认 pm_send_succeed / appendpmnode，真实成功的响应一个都不匹配，
+     * 就会掉进「站点没有返回成功标志」——这正是用户遇到的「明明发出去了却报失败」。
+     * 现在的顺序是：站点给出的失败原因优先 → 已知限制文案 → 新消息节点等成功特征 →
+     * 都没命中时回读会话页核对正文是否真的落库。</p>
      */
     fun sendPm(
         uid: String,
@@ -602,24 +662,145 @@ object HiApi {
             // Referer 用会话页本身：与浏览器里点「发送」时发出的请求一致
             val resp = HiHttp.post(HiUrls.pmReplySubmit(uid), fields, HiUrls.pmChat(uid))
             val body = resp.body
-            val failed = Regex("id=\"ajaxerror\"[^>]*>(.*?)</", RegexOption.DOT_MATCHES_ALL)
-                .find(body)?.groupValues?.get(1)
-                ?.replace(Regex("<[^>]+>"), "")?.trim()
+            val reason = pmReplyFailReason(body)
             when {
-                !failed.isNullOrBlank() -> com.marvis.hipda.model.PostResult(false, failed)
-                body.contains("pm_send_succeed") || body.contains("appendpmnode") ||
-                    body.contains("succeedhandle_pm") -> {
+                // 站点明确说了失败原因（权限 / 频繁 / 验证码 / 不能发给自己…），直接转成人话
+                reason != null -> com.marvis.hipda.model.PostResult(false, reason)
+                // 成功判定放在关键词之前：成功响应会把刚发的正文回显在 CDATA 里，
+                // 正文里恰好有「太快」「验证码」这类词时不能误判成失败
+                pmReplySucceeded(body) -> {
                     HiHttp.clearPageCache()
                     com.marvis.hipda.model.PostResult(true, "已发送")
                 }
-                body.contains("两次发送短消息太快") || body.contains("太快") ->
-                    com.marvis.hipda.model.PostResult(false, "两次发送间隔太短，请稍后再试。")
-                else -> com.marvis.hipda.model.PostResult(false, "站点没有返回成功标志，请稍后重试或改用浏览器打开。")
+                else -> {
+                    val hint = pmReplyLimitHint(body)
+                    if (hint != null) {
+                        com.marvis.hipda.model.PostResult(false, hint)
+                    } else {
+                        // 响应既无失败证据也无成功特征（站点换模板、被中间页拦住等）：
+                        // 回读会话页核对这条消息在不在，避免把已发送误判成失败
+                        val landed = pmReplyLanded(uid, message)
+                        if (landed) {
+                            HiHttp.clearPageCache()
+                            com.marvis.hipda.model.PostResult(true, "已发送")
+                        } else {
+                            com.marvis.hipda.model.PostResult(
+                                false,
+                                "站点没给出明确结果，会话里也没看到这条消息。稍后刷新看看，或改用浏览器确认。"
+                            )
+                        }
+                    }
+                }
             }
         } catch (e: CfChallengeException) {
             com.marvis.hipda.model.PostResult(false, "站点要求 Cloudflare 验证，请先完成验证。")
         } catch (e: Exception) {
             com.marvis.hipda.model.PostResult(false, "发送失败：" + (e.message ?: "网络异常"))
+        }
+    }
+
+    /**
+     * 从 pm.php 的回复响应里提取站点**明确给出**的失败原因，没有失败证据时返回 null。
+     * 覆盖两种真实形态：inajax 的 XML/CDATA 回调 messagehandle_pmreply('0', 原因)、
+     * 整页模式的 class="alert_error" / id="ajaxerror"。
+     */
+    private fun pmReplyFailReason(body: String): String? {
+        // ① messagehandle_pmreply('0', '原因') —— 站点失败回调用法（实测给自己发消息返回的就是它）
+        Regex("""messagehandle_pmreply\(\s*['"]0['"]\s*,\s*'([^']*)'""")
+            .find(body)?.groupValues?.get(1)
+            ?.let { return pmFriendly(it) }
+        Regex("""messagehandle_pmreply\(\s*['"]0['"]\s*,\s*"([^"]*)"""")
+            .find(body)?.groupValues?.get(1)
+            ?.let { return pmFriendly(it) }
+        // ② class="alert_error" 里的整段文字
+        Regex("""<div class="alert_error">(.*?)</div>""", RegexOption.DOT_MATCHES_ALL)
+            .find(body)?.groupValues?.get(1)
+            ?.let { pmText(it) }?.takeIf { it.isNotBlank() }
+            ?.let { return pmFriendly(it) }
+        // ③ id="ajaxerror"（Discuz 老版 ajax 错误容器）
+        Regex("""id="ajaxerror"[^>]*>(.*?)</""", RegexOption.DOT_MATCHES_ALL)
+            .find(body)?.groupValues?.get(1)
+            ?.let { pmText(it) }?.takeIf { it.isNotBlank() }
+            ?.let { return pmFriendly(it) }
+        return null
+    }
+
+    /**
+     * 站点没走回调、直接把限制文案吐在页面上时的兜底识别（频率 / 验证码 / 登录失效 / 权限）。
+     * 只在响应里没有成功特征时才调用，避免把回显正文里的词误判成失败。
+     */
+    private fun pmReplyLimitHint(body: String): String? {
+        val plain = pmText(body)
+        if (plain.contains("太快") || plain.contains("两次发送短消息")) return "两次发送间隔太短，请稍后再试。"
+        if (plain.contains("验证码") || plain.contains("seccode")) return "站点要求填验证码，请到网页端发送这条消息。"
+        if (plain.contains("没有登录") || plain.contains("请先登录") || plain.contains("登录后才能")) {
+            return "登录状态失效了，请重新登录后再发。"
+        }
+        if (plain.contains("不能给自己发消息")) return "不能给自己发消息。"
+        if (plain.contains("权限") || plain.contains("不允许") || plain.contains("禁止")) {
+            return "站点不允许这次发送：" + plain.take(80)
+        }
+        return null
+    }
+
+    /** 响应里是否出现了「这条消息已经进会话」的成功特征 */
+    private fun pmReplySucceeded(body: String): Boolean {
+        // 实测成功响应：CDATA 中的新消息节点 <li id="pm_10431074" class="s_clear self">
+        if (Regex("""<li id="pm_\d+"[^>]*class="[^"]*s_clear""").containsMatchIn(body)) return true
+        // 其他站点模板下可能出现过的标志，保留兼容
+        if (body.contains("pm_send_succeed") || body.contains("appendpmnode")) return true
+        if (body.contains("succeedhandle_pm")) return true
+        if (Regex("""messagehandle_pmreply\(\s*['"]1['"]""").containsMatchIn(body)) return true
+        // 整页模式：站点把会话重新渲染出来，且里面已经带上了刚发的这条
+        if (body.contains("id=\"pmform\"") && body.contains("class=\"s_clear self\"")) return true
+        return false
+    }
+
+    /** 回读会话页，核对刚发的正文是否真的落库（只用于响应无法判定时的兜底） */
+    private fun pmReplyLanded(uid: String, message: String): Boolean {
+        return try {
+            val html = HiHttp.get(HiUrls.pmChat(uid), HiUrls.baseUrl).body
+            pmLanded(html, message)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun pmLanded(html: String, message: String): Boolean {
+        val raw = message.trim()
+        if (raw.isEmpty()) return false
+        val escaped = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\"", "&quot;").replace("'", "&#39;")
+        val probe = if (raw.length > 24) raw.substring(0, 24) else raw
+        val probeEscaped = if (escaped.length > 24) escaped.substring(0, 24) else escaped
+        val flat = html.replace(Regex("\\s+"), " ")
+        return flat.contains(probe) || flat.contains(probeEscaped)
+    }
+
+    /** 去标签 + 反转义 + 去掉 CDATA 包裹，得到可读文字 */
+    private fun pmText(html: String): String = html
+        .replace("<![CDATA[", " ")
+        .replace("]]>", " ")
+        .replace(Regex("(?is)<script.*?</script>"), " ")
+        .replace(Regex("<[^>]+>"), " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    /** 把站点原话收敛成一句人话；站点原话本身够清楚时原样用 */
+    private fun pmFriendly(reason: String): String {
+        val text = reason.trim().trimEnd('。', '.', '!', '！')
+        if (text.isEmpty()) return "发送失败，请稍后重试。"
+        return when {
+            text.contains("太快") || text.contains("两次发送") -> "两次发送间隔太短，请稍后再试。"
+            text.contains("验证码") -> "站点要求填验证码，请到网页端发送这条消息。"
+            text.contains("没有登录") || text.contains("请先登录") -> "登录状态失效了，请重新登录后再发。"
+            else -> text + "。"
         }
     }
 

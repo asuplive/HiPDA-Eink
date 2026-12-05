@@ -33,6 +33,14 @@ object HiUrls {
     fun lastPage(tid: String): String =
         baseUrl + "redirect.php?goto=lastpost&from=fastpost&tid=" + tid
 
+    /**
+     * 附件下载用的来源页（防盗链）。
+     * 站点校验附件请求的 Referer，缺失或不是本站帖子页时直接 403，
+     * 所以下载请求必须带上「同一帖子的正文地址」。
+     */
+    fun threadReferer(tid: String): String =
+        if (tid.isBlank()) baseUrl else baseUrl + "viewthread.php?tid=" + tid
+
     val myThreadsUrl: String get() = baseUrl + "my.php?item=threads"
     val myRepliesUrl: String get() = baseUrl + "my.php?item=posts"
     val myFavoritesUrl: String get() = baseUrl + "my.php?item=favorites&type=thread"
@@ -102,6 +110,17 @@ object HiUrls {
         return baseUrl + "post.php?action=reply&tid=" + tid + tail + "&repquote=yes&pid=" + pid
     }
 
+    /**
+     * 编辑楼层表单（post.php?action=edit）。
+     *
+     * 实测（tid=3479054&pid=74988131）：action 必须带 action=edit，fid/tid/pid 三者齐全时
+     * 站点才返回带原正文的编辑表单；fid 留空也能出表单，但从楼层里抓到的真实地址带 fid，优先用它。
+     */
+    fun editForm(fid: String, tid: String, pid: String): String {
+        val tail = if (fid.isBlank()) "" else "&fid=" + fid
+        return baseUrl + "post.php?action=edit" + tail + "&tid=" + tid + "&pid=" + pid
+    }
+
     /** 举报（报告）页：站点自带的报告表单，必需参数是 tid + pid */
     fun report(fid: String, tid: String, pid: String): String {
         val tail = if (fid.isBlank()) "" else "&fid=" + fid
@@ -115,6 +134,52 @@ object HiUrls {
     fun search(keyword: String): String =
         baseUrl + "search.php?srchtype=title&srchtxt=" + java.net.URLEncoder.encode(keyword, "GBK") +
             "&searchsubmit=true&st=on&srchuname=&srchfilter=all&srchfrom=0&before=&orderby=lastpost&ascdesc=desc"
+
+    /**
+     * 高级搜索地址。
+     *
+     * <p>参数名与取值全部来自登录态 search.php 高级搜索表单实测（2026-12 抓取核对）：
+     * srchtype 固定 title（按标题）；srchtxt 关键词；srchuname 作者；
+     * srchfilter = all / digest / top（全部 / 精华 / 置顶主题）；
+     * special[] = 1..5（投票 / 商品 / 悬赏 / 活动 / 辩论，可多选，不传即不限）；
+     * srchfrom 为秒数（0 / 1天 / 2天 / 1周 / 1月 / 3月 / 6月 / 1年），
+     * before=1 表示「以前」，为空表示「以内」；
+     * orderby = lastpost / dateline / replies / views（回复时间 / 发布时间 / 回复数量 / 浏览次数），
+     * ascdesc = asc / desc；
+     * srchfid[] 为版块 fid，可多选，不传即全部版块。</p>
+     *
+     * <p>站点要求关键词或作者至少有一个，否则返回「您没有指定要搜索的关键字或用户名」，
+     * 这一条由页面在提交前就挡掉。</p>
+     */
+    fun advancedSearch(
+        keyword: String,
+        author: String,
+        range: String,
+        specials: List<String>,
+        fromSeconds: Int,
+        before: Boolean,
+        orderBy: String,
+        ascending: Boolean,
+        fids: List<String>
+    ): String {
+        val sb = StringBuilder(baseUrl).append("search.php?srchtype=title")
+        if (keyword.isNotBlank()) sb.append("&srchtxt=").append(gbk(keyword))
+        sb.append("&searchsubmit=true")
+        if (author.isNotBlank()) sb.append("&srchuname=").append(gbk(author))
+        sb.append("&srchfilter=").append(if (range.isBlank()) "all" else range)
+        for (s in specials) sb.append("&special%5B%5D=").append(s)
+        sb.append("&srchfrom=").append(if (fromSeconds <= 0) "0" else fromSeconds.toString())
+        sb.append("&before=").append(if (before) "1" else "")
+        sb.append("&orderby=").append(if (orderBy.isBlank()) "lastpost" else orderBy)
+        sb.append("&ascdesc=").append(if (ascending) "asc" else "desc")
+        for (fid in fids) {
+            if (fid.isBlank() || !fid.all { it.isDigit() }) continue
+            sb.append("&srchfid%5B%5D=").append(fid)
+        }
+        return sb.toString()
+    }
+
+    private fun gbk(text: String): String = java.net.URLEncoder.encode(text, "GBK")
 
     fun userInfo(uid: String): String = baseUrl + "space.php?uid=" + uid
 

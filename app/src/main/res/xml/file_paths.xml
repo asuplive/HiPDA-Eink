@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 可共享路径：附件统一落在公共 Downloads/HiPDA 下。
+  Android 10+ 的下载走 MediaStore（拿到的是 content:// media Uri），不经过这里；
+  这份配置只服务低版本（写公共目录后需要把 file:// 转成 content:// 交给系统打开）。
+-->
+<paths>
+    <external-path name="downloads" path="Download/" />
+    <external-files-path name="external_files" path="." />
+    <files-path name="internal_files" path="." />
+</paths>

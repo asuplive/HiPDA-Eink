@@ -184,6 +184,21 @@ object HiHttp {
     }
 
     /**
+     * 附件下载：复用同一份 Cookie / UA / 连接池，返回「还没读走」的响应，由调用方边读边写。
+     * 与 get() 的关键差别是不整包读进内存 —— zip / apk 动辄几十 MB，整包读会直接 OOM。
+     * Accept-Encoding 固定 identity：附件按原始字节落盘，不能被 gzip 改动。
+     */
+    fun stream(url: String, referer: String? = null): okhttp3.Response {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", UA)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+        if (referer != null) builder.header("Referer", referer)
+        return requireClient().newCall(builder.build()).execute()
+    }
+
+    /**
      * 网络抖动兜底：连接被重置、TLS 握手超时、网关 5xx 这类一次性失败，
      * 隔 300ms 重发一次基本就恢复了，比让用户盯着「加载失败」再手点一次省事。
      * Cloudflare 挑战与未登录是明确响应，不重试。
