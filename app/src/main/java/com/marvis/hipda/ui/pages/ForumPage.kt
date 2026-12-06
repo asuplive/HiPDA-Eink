@@ -4,6 +4,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import com.marvis.hipda.data.Forums
+import com.marvis.hipda.data.BlockStore
 import com.marvis.hipda.data.Prefs
 import com.marvis.hipda.model.Forum
 import com.marvis.hipda.net.HiParser
@@ -26,6 +27,8 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
     private val rowHeight = dpD(62f)
     private var syncing = false
     private var syncTip = ""
+    /** 本次浏览里临时展开被屏蔽的版块（不进设置，退出首页即恢复折叠） */
+    private var showBlocked = false
 
     override val title: String = "HiPDA"
 
@@ -119,11 +122,41 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
     private fun render() {
         clearBody()
         body.addView(headerBar())
+        // 屏蔽的版块默认折起来：首页板块不多，但被屏蔽的往往是常逛之外的噪音源，
+        // 折成一行「已屏蔽 N 个」既能减少误点，也保留恢复入口
+        var hiddenBoards = 0
         for ((name, list) in Forums.grouped()) {
+            val rows = list.filter {
+                showBlocked || BlockStore.forumHit(it.fid, it.name) == null
+            }
+            if (!showBlocked) hiddenBoards += list.size - rows.size
+            if (rows.isEmpty()) continue
             body.addView(groupHeader(name))
-            for (forum in list) {
+            for (forum in rows) {
                 body.addView(forumRow(forum))
             }
+        }
+        if (hiddenBoards > 0 || showBlocked) {
+            val txt = if (showBlocked) {
+                "恢复按屏蔽规则折叠版块（" + BlockStore.forums().size + " 条规则）"
+            } else {
+                "已屏蔽 " + hiddenBoards + " 个版块 · 点此显示"
+            }
+            val tv = Ui.text(host, txt, Theme.smallSize, Theme.ink, bold = true)
+            tv.setPadding(dpD(10f), dpD(9f), dpD(10f), dpD(9f))
+            tv.background = Ui.card(host, stroke = true, fill = false)
+            tv.isClickable = true
+            tv.setOnClickListener {
+                showBlocked = !showBlocked
+                render()
+                chrome()
+            }
+            body.addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dpD(10f) }
+            )
         }
         if (syncTip.isNotBlank()) {
             body.addView(

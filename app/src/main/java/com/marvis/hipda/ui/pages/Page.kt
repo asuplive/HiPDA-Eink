@@ -36,6 +36,12 @@ abstract class Page(val host: MainActivity) : FrameLayout(host) {
     /** 重新载入当前内容（登录 / 验证通过后刷新） */
     open fun refresh() {}
 
+    /**
+     * 页面被离开（返回上一页 / 被新页面顶掉）时回调。
+     * 用来把「读到哪」这类还没落盘的状态立刻存好，避免用户翻完就退时丢位置。
+     */
+    open fun onLeave() {}
+
     fun chrome() = host.refreshChrome()
 
     /** 下拉刷新 / 重新拉取：先废掉页面短缓存，避免刷新后还是 60 秒内的旧页面 */
@@ -180,6 +186,7 @@ abstract class ScrollPage(host: MainActivity) : Page(host) {
         scroller.setOnScrollChangeListener { _, _, y, oldY, _ ->
             if (y > oldY + dpD(24f)) host.onPageTurnedForward()
             else if (y < oldY - dpD(24f)) host.onPageTurnedBackward()
+            onScrolled(y, oldY)
             chrome()
         }
         pager?.onBoundary = { dir ->
@@ -238,6 +245,9 @@ abstract class ScrollPage(host: MainActivity) : Page(host) {
     open fun hasPrevChunk(): Boolean = false
     open fun onReachedEnd() {}
     open fun onReachedStart() {}
+
+    /** 滚动位置变化（整屏翻页同样会走这里），默认不处理；帖子详情页用它记「读到哪一楼」 */
+    protected open fun onScrolled(y: Int, oldY: Int) {}
 
     override fun pageText(): String {
         val p = pager ?: return ""

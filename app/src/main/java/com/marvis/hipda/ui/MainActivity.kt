@@ -389,6 +389,8 @@ class MainActivity : AppCompatActivity() {
     fun pop(): Boolean {
         if (stack.size <= 1) return false
         val removed = stack.removeAt(stack.size - 1)
+        // 离页先给页面一次收尾机会（记录浏览位置等），再摘掉视图
+        removed.onLeave()
         (removed.parent as? ViewGroup)?.removeView(removed)
         val next = stack.last()
         contentHost.removeAllViews()
@@ -404,7 +406,10 @@ class MainActivity : AppCompatActivity() {
         val copy = ArrayList(stack)
         stack.clear()
         contentHost.removeAllViews()
-        for (p in copy) (p.parent as? ViewGroup)?.removeView(p)
+        for (p in copy) {
+            p.onLeave()
+            (p.parent as? ViewGroup)?.removeView(p)
+        }
         push(page, false)
     }
 

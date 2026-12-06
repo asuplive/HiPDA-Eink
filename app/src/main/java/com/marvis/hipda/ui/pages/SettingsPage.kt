@@ -8,9 +8,12 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import com.marvis.hipda.data.BlockStore
+import com.marvis.hipda.data.DraftStore
 import com.marvis.hipda.data.FeedCache
 import com.marvis.hipda.data.OfflineStore
 import com.marvis.hipda.data.Prefs
+import com.marvis.hipda.data.ReadPosStore
 import com.marvis.hipda.net.HiHttp
 import com.marvis.hipda.ui.MainActivity
 import com.marvis.hipda.ui.PageKeys
@@ -18,6 +21,7 @@ import com.marvis.hipda.ui.Theme
 import com.marvis.hipda.ui.Ui
 import com.marvis.hipda.ui.dpD
 import com.marvis.hipda.util.OfflineFetcher
+import com.marvis.hipda.util.ToolRow
 
 /** 设置页：E-Ink 模式开关即在这里 */
 class SettingsPage(host: MainActivity) : ScrollPage(host) {
@@ -135,6 +139,22 @@ class SettingsPage(host: MainActivity) : ScrollPage(host) {
                     "关闭后不再显示该标签，也不留多余间隔。"
             )
         )
+        body.addView(row("记录浏览的楼层", if (Prefs.rememberFloor) "开" else "关") {
+            Prefs.rememberFloor = !Prefs.rememberFloor
+            render()
+            chrome()
+        })
+        body.addView(
+            hint(
+                "默认开启。每读到一个位置就记下「帖子 + 楼层」，下次点进同一个帖子直接到上次看到的那一楼，" +
+                    "下方标「上次位置」的楼层就是它；用返回键退出、切到别的页面都会记一次。\n" +
+                    "关闭后既不记录也不自动定位，之后进帖都从第一页第一楼开始；已记下的位置保留不删，" +
+                    "重新打开立刻恢复使用。"
+            )
+        )
+        body.addView(row("清除浏览过的楼层记录", ReadPosStore.count().toString() + " 个帖子") {
+            confirmClearReadPos()
+        })
         body.addView(row("浏览过的帖子自动缓存", if (Prefs.cacheVisitedThreads) "开" else "关") {
             Prefs.cacheVisitedThreads = !Prefs.cacheVisitedThreads
             render()
@@ -145,6 +165,46 @@ class SettingsPage(host: MainActivity) : ScrollPage(host) {
                 "默认关闭。开启后点开过的帖子会把正文顺手存到本机，断网或被拦截时照样能读，越看越全；" +
                     "关闭后不存新内容，「缓存」里已存的浏览内容可用「清除浏览内容」清掉。" +
                     "「我的收藏」里主动点的「离线缓存」不受此开关影响。"
+            )
+        )
+
+        body.addView(sectionLabel("帖子工具按钮"))
+        ToolRow.LABELS.forEach { (key, label) ->
+            body.addView(row(label + " 按钮", if (Prefs.toolVisible(key)) "显示" else "隐藏") {
+                Prefs.toggleToolVisible(key)
+                render()
+                chrome()
+            })
+        }
+        body.addView(
+            hint(
+                "帖子详情页正文顶部那一行工具按钮，五个各自独立开关，改完再进帖子即时生效。\n" +
+                    "默认只显示「只看楼主 / 搜索 / 跳转」；「导出」「屏蔽」默认隐藏，需要时在这里打开。\n" +
+                    "五个全关时整行不显示，正文直接顶到最上面。"
+            )
+        )
+
+        body.addView(sectionLabel("过滤与草稿"))
+        body.addView(row("屏蔽生效", if (BlockStore.enabled) "开" else "关") {
+            BlockStore.enabled = !BlockStore.enabled
+            render()
+            chrome()
+        })
+        body.addView(
+            hint(
+                "命中屏蔽规则的帖子与楼层只在本地折叠，站点数据不受影响；任意列表顶部点「已折叠 N 条」可临时展开。"
+            )
+        )
+        body.addView(row("屏蔽规则", BlockStore.summary()) {
+            host.push(BlockRulesPage(host))
+        })
+        body.addView(row("草稿箱", draftLabel()) {
+            host.push(DraftBoxPage(host))
+        })
+        body.addView(
+            hint(
+                "写帖、回帖、编辑时输入的内容会自动存草稿（停顿约 1 秒落盘），" +
+                    "提交失败会自动进「失败待重试」，网络恢复后从草稿箱点开即可再提交。"
             )
         )
 
@@ -341,6 +401,29 @@ class SettingsPage(host: MainActivity) : ScrollPage(host) {
             .show()
     }
 
+    private fun confirmClearReadPos() {
+        val n = ReadPosStore.count()
+        if (n == 0) {
+            AlertDialog.Builder(host)
+                .setTitle("清除浏览过的楼层记录")
+                .setMessage("现在没有记录：进帖读一段就会自动记下，下次点进来直接回到那一步。")
+                .setPositiveButton("知道了", null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(host)
+            .setTitle("清除浏览过的楼层记录")
+            .setMessage("将清掉 " + n + " 个帖子的「读到哪一楼」记录，只影响本机；清掉后再进帖从第一楼开始。" +
+                "帖子正文、离线包、收藏都不受影响。")
+            .setPositiveButton("清除") { _, _ ->
+                ReadPosStore.clearAll()
+                render()
+                chrome()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun confirmClearRead() {
         AlertDialog.Builder(host)
             .setTitle("清除浏览内容")
@@ -434,6 +517,13 @@ class SettingsPage(host: MainActivity) : ScrollPage(host) {
         }
         render()
         chrome()
+    }
+
+    private fun draftLabel(): String {
+        val failed = DraftStore.failedCount()
+        val total = DraftStore.count()
+        if (total == 0) return "空"
+        return if (failed > 0) total.toString() + " 条 · " + failed + " 条待重试" else total.toString() + " 条"
     }
 
     private fun sectionLabel(text: String): View {

@@ -7,6 +7,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import com.marvis.hipda.data.BlockStore
 import com.marvis.hipda.data.FeedCache
 import com.marvis.hipda.data.OfflineStore
 import com.marvis.hipda.model.FeedItem
@@ -54,6 +55,9 @@ class FeedListPage(
 
     /** 当前列表来自本地缓存时的写入时间（0 表示内容来自刚刚的实时请求） */
     private var cacheAt = 0L
+
+    /** 本次浏览里是否临时取消屏蔽折叠（退出列表即恢复按规则折叠） */
+    private var showFolded = false
 
     /** 顶部「离线缓存」按钮：缓存进行中要实时改文字，所以留一个引用 */
     private var offlineBtn: TextView? = null
@@ -195,7 +199,46 @@ class FeedListPage(
             )
         }
 
+        // 本地屏蔽：命中的条目不进列表，只留一行折叠提示，点一下可临时全部显示
+        val visible = ArrayList<FeedItem>()
+        var folded = 0
         for (item in items) {
+            val hit = BlockStore.hitThread(item.author, "", item.title, "", item.forumName)
+            if (hit == null || showFolded) visible.add(item) else folded++
+        }
+        if (folded > 0 || showFolded) {
+            val tip = if (showFolded) {
+                "屏蔽规则已暂停：正在显示全部 " + items.size + " 条（点此恢复折叠）"
+            } else {
+                "已按屏蔽规则折叠 " + folded + " 条（点此全部显示）"
+            }
+            val tv = Ui.text(host, tip, Theme.smallSize, Theme.ink, bold = true)
+            tv.setPadding(dpD(10f), dpD(7f), dpD(10f), dpD(7f))
+            tv.background = Ui.card(host, stroke = true, fill = false)
+            tv.isClickable = true
+            tv.setOnClickListener {
+                showFolded = !showFolded
+                render()
+            }
+            body.addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dpD(8f) }
+            )
+        }
+        if (visible.isEmpty() && items.isNotEmpty()) {
+            body.addView(
+                noticeView("这一页都被屏蔽规则折叠了。", "全部显示") {
+                    showFolded = true
+                    render()
+                }
+            )
+            chrome()
+            return
+        }
+
+        for (item in visible) {
             body.addView(feedCard(item))
         }
 
@@ -244,8 +287,9 @@ class FeedListPage(
         }
         val choices = arrayOf(
             "只缓存列表条目（最快）",
-            "缓存正文与图片 · 每帖第一页",
-            "缓存正文与图片 · 全部页（最彻底）"
+            "缓存正文与图片 · 每帖第一页（已有的跳过）",
+            "缓存正文与图片 · 全部页（已有的跳过）",
+            "全部重抓一遍（帖子有更新时用）"
         )
         AlertDialog.Builder(host)
             .setTitle("离线缓存")
@@ -254,6 +298,7 @@ class FeedListPage(
                     0 -> cacheNow()
                     1 -> startOffline(allPages = false)
                     2 -> startOffline(allPages = true)
+                    3 -> startOffline(allPages = true, refresh = true)
                 }
             }
             .setNegativeButton("取消", null)
@@ -261,10 +306,10 @@ class FeedListPage(
     }
 
     /** 先存列表本身（离线至少能翻标题），再逐帖抓正文与图片 */
-    private fun startOffline(allPages: Boolean) {
+    private fun startOffline(allPages: Boolean, refresh: Boolean = false) {
         cacheNow()
         if (OfflineFetcher.isRunning()) return
-        OfflineFetcher.start(allPages) { st ->
+        OfflineFetcher.start(allPages, refresh) { st ->
             Toast.makeText(host, st.message, Toast.LENGTH_LONG).show()
             render()
         }
@@ -278,6 +323,8 @@ class FeedListPage(
         append("进度 ").append(st.done).append("/").append(st.total).append(" 篇")
         if (st.pages > 0) append("　·　").append(st.pages).append(" 页")
         if (st.images > 0) append("　·　").append(st.images).append(" 张图")
+        if (st.skipped > 0) append("　·　已存跳过 ").append(st.skipped)
+        if (st.failed > 0) append("　·　失败 ").append(st.failed)
         if (st.current.isNotBlank()) {
             append("\n正在处理：").append(st.current)
         }

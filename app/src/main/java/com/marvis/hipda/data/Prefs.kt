@@ -2,6 +2,7 @@ package com.marvis.hipda.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.marvis.hipda.util.ToolRow
 
 /**
  * 全局偏好设置。
@@ -78,6 +79,28 @@ object Prefs {
     }
 
     // ────────────────────────────────────────────────────────────────
+    // 帖子详情页工具行：只看楼主 / 搜索 / 跳转 / 导出 / 屏蔽，可各自显示或隐藏
+    // 默认只显示只看楼主、搜索、跳转；导出、屏蔽默认隐藏
+    // ────────────────────────────────────────────────────────────────
+
+    /** 某个工具按钮是否显示，未设置过时用默认值（见 ToolRow.defaultOf） */
+    fun toolVisible(key: String): Boolean =
+        sp.getBoolean("tool_visible_" + key, ToolRow.defaultOf(key))
+
+    fun setToolVisible(key: String, value: Boolean) =
+        sp.edit().putBoolean("tool_visible_" + key, value).apply()
+
+    /** 取反并保存，返回切换后的状态 */
+    fun toggleToolVisible(key: String): Boolean {
+        val next = !toolVisible(key)
+        setToolVisible(key, next)
+        return next
+    }
+
+    /** 当前五个按钮的显隐快照，交给 ToolRow.visibleKeys 决定渲染哪些 */
+    fun toolFlags(): Map<String, Boolean> = ToolRow.KEYS.associateWith { toolVisible(it) }
+
+    // ────────────────────────────────────────────────────────────────
     // 帖子设置：头像 / 帖子状态标注 / 作者资料（默认只有「帖子状态」开启）
     // ────────────────────────────────────────────────────────────────
 
@@ -128,6 +151,15 @@ object Prefs {
     var cacheVisitedThreads: Boolean
         get() = sp.getBoolean("post_cache_visited", false)
         set(value) = sp.edit().putBoolean("post_cache_visited", value).apply()
+
+    /**
+     * 记录浏览的楼层：默认开。
+     * 开启后每读到一个位置就记下「帖子 + 楼层」，下次点进同一个帖子直接到上次读到的那一楼；
+     * 关闭后不再记录也不再自动定位，已记下的内容保留不删（重新开启立刻恢复使用）。
+     */
+    var rememberFloor: Boolean
+        get() = sp.getBoolean("remember_floor", true)
+        set(value) = sp.edit().putBoolean("remember_floor", value).apply()
 
     /** 每隔多少页做一次全刷（E-Ink 残影控制） */
     var fullRefreshPages: Int

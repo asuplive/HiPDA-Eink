@@ -4,6 +4,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
+import com.marvis.hipda.data.BlockStore
 import com.marvis.hipda.data.Prefs
 import com.marvis.hipda.model.ThreadItem
 import com.marvis.hipda.net.CfChallengeException
@@ -39,6 +40,9 @@ class ThreadListPage(
     /** 列表顶部那一行纯灰阶状态文字：正在刷新… / 已刷新 / 刷新失败，下拉重试 */
     private var pullState: String? = null
     private var statusView: View? = null
+
+    /** 本次浏览里是否临时取消屏蔽折叠（不进设置，退出列表即恢复按规则折叠） */
+    private var showFolded = false
 
     private val rowHeight = dpD(66f)
 
@@ -139,7 +143,46 @@ class ThreadListPage(
             chrome()
             return
         }
+        // 本地屏蔽：命中的帖子整条折叠不显示，只留一行「已折叠 N 条」提示，点开可看
+        val visible = ArrayList<ThreadItem>()
+        var folded = 0
         for (item in items) {
+            // 带上 fid：屏蔽「版块」时用 id 比对才稳（版块名在站点上常带后缀差异）
+            val hit = BlockStore.hitThread(item.author, item.authorId, item.title, fid, forumName)
+            if (hit == null || showFolded) visible.add(item) else folded++
+        }
+        if (folded > 0 || showFolded) {
+            val tip = if (showFolded) {
+                "屏蔽规则已暂停：正在显示全部 " + items.size + " 条（点此恢复折叠）"
+            } else {
+                "已按屏蔽规则折叠 " + folded + " 条（点此全部显示）"
+            }
+            val tv = Ui.text(host, tip, Theme.smallSize, Theme.ink, bold = true)
+            tv.setPadding(dpD(10f), dpD(7f), dpD(10f), dpD(7f))
+            tv.background = Ui.card(host, stroke = true, fill = false)
+            tv.isClickable = true
+            tv.setOnClickListener {
+                showFolded = !showFolded
+                render()
+            }
+            body.addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dpD(8f) }
+            )
+        }
+        if (visible.isEmpty() && items.isNotEmpty()) {
+            body.addView(
+                noticeView("这一页的帖子都被屏蔽规则折叠了。", "全部显示") {
+                    showFolded = true
+                    render()
+                }
+            )
+            chrome()
+            return
+        }
+        for (item in visible) {
             body.addView(threadRow(item))
         }
         val pullHint = if (page == 1) "　·　已在顶部时下滑刷新" else ""

@@ -1,11 +1,16 @@
 package com.marvis.hipda.ui.pages
 
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
+import com.marvis.hipda.data.DraftStore
 import com.marvis.hipda.model.FormSpec
 import com.marvis.hipda.net.HiApi
 import com.marvis.hipda.net.HiUrls
@@ -39,6 +44,10 @@ class PostEditorPage(
     private val initialMessage: String = "",
     /** 非空表示「编辑该楼层」：值是站点的 pid，编辑表单按 pid 定位 */
     private val editPid: String = "",
+    /** 从草稿箱点进来时带上的草稿：标题与正文以草稿为准，表单预填只补空位 */
+    private val restore: DraftStore.Draft? = null,
+    /** 草稿箱里点「重试提交」进来：表单参数一取到就自动再提交一次，不用用户再找按钮 */
+    private val autoSubmit: Boolean = false,
     /** 提交成功后回到哪个页面（一般是帖子详情页） */
     private val onPosted: (() -> Unit)? = null
 ) : ScrollPage(host) {
@@ -73,8 +82,117 @@ class PostEditorPage(
     }
 
     init {
+        // 草稿优先：先落草稿内容，再让 loadSpec 的表单预填只补空位，避免把恢复的内容覆盖回站点原样
+        restore?.let { d ->
+            if (showSubject && d.subject.isNotBlank()) subjectInput.setText(d.subject)
+            if (d.message.isNotBlank()) messageInput.setText(d.message)
+            if (d.categoryId.isNotBlank()) categoryId = d.categoryId
+            initialSubject = d.subject
+            initialBody = d.message
+        }
         render()
+        watchInputs()
         loadSpec()
+    }
+
+    // ── 草稿自动保存 ────────────────────────────────────────────
+
+    /** 草稿键按「场景 + 目标」固定：同一帖的回复始终落同一条草稿，不会越写越多 */
+    private val draftKey: String = restore?.key ?: when {
+        isEdit -> "edit:" + tid + ":" + editPid
+        newThread -> "new:" + fid
+        else -> "reply:" + tid
+    }
+
+    private val draftHandler = Handler(Looper.getMainLooper())
+
+    /** 输入停顿 900ms 才写盘：既不会丢，也不会一个字一次 I/O */
+    private val draftTask = Runnable { saveDraft() }
+
+    /** 提交成功后不再自动保存，否则刚清掉的草稿会被 onLeave 又写回来 */
+    private var posted = false
+
+    /** 自动重试只做一次：失败后交回用户，避免网络异常时反复提交造成重复楼层 */
+    private var autoRetried = false
+
+    private fun watchInputs() {
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                scheduleSave()
+            }
+        }
+        subjectInput.addTextChangedListener(watcher)
+        messageInput.addTextChangedListener(watcher)
+    }
+
+    private fun scheduleSave() {
+        if (posted) return
+        draftHandler.removeCallbacks(draftTask)
+        draftHandler.postDelayed(draftTask, 900L)
+    }
+
+    private fun threadTitle(): String {
+        val fromSpec = spec?.subject.orEmpty().trim()
+        return when {
+            isEdit -> fromSpec.ifBlank { restore?.threadTitle.orEmpty() }
+            newThread -> subjectInput.text?.toString()?.trim().orEmpty()
+                .ifBlank { restore?.threadTitle.orEmpty() }
+            else -> replySubject.ifBlank { fromSpec }.ifBlank { restore?.threadTitle.orEmpty() }
+        }
+    }
+
+    /**
+     * 把当前输入存进草稿箱。
+     *
+     * @param force  true 表示不管有没有改动都写（手动存草稿、提交失败备份）
+     * @param failure 非空表示这是一次「提交失败备份」，会附上失败原因供草稿箱重试时参考
+     * @return 是否真的写入了内容
+     */
+    private fun saveDraft(force: Boolean = false, failure: String? = null): Boolean {
+        if (posted) return false
+        val bodyNow = messageInput.text?.toString().orEmpty()
+        val subjectNow = if (showSubject) subjectInput.text?.toString().orEmpty() else ""
+        val changed = bodyNow != initialBody || (showSubject && subjectNow != initialSubject)
+        if (!force && !changed) return false
+        if (bodyNow.isBlank() && subjectNow.isBlank()) {
+            // 全空等于没草稿，顺手清掉旧的那条
+            DraftStore.remove(draftKey)
+            return false
+        }
+        DraftStore.save(
+            DraftStore.Draft(
+                key = draftKey,
+                kind = if (isEdit) "编辑" else if (newThread) "发新帖" else "回复",
+                tid = tid,
+                fid = fid,
+                newThread = newThread,
+                replySubject = replySubject,
+                formUrlOverride = formUrlOverride,
+                editPid = editPid,
+                initialMessage = initialMessage,
+                subject = subjectNow,
+                message = bodyNow,
+                categoryId = categoryId,
+                threadTitle = threadTitle()
+            )
+        )
+        if (failure != null) DraftStore.markFailure(draftKey, failure)
+        return true
+    }
+
+    private fun saveDraftNow() {
+        draftHandler.removeCallbacks(draftTask)
+        val ok = saveDraft(force = true)
+        statusText = if (ok) "已存入草稿箱（草稿箱 → 点开可继续写）" else "内容为空，没有存草稿"
+        render()
+        chrome()
+    }
+
+    override fun onLeave() {
+        draftHandler.removeCallbacks(draftTask)
+        saveDraft()
     }
 
     private fun formUrl(): String = when {
@@ -116,6 +234,11 @@ class PostEditorPage(
                         initialBody = messageInput.text?.toString().orEmpty()
                         initialSubject = subjectInput.text?.toString().orEmpty()
                         render()
+                        // 重试入口：参数到手就直接再提交一次。只做一次，失败后回到普通的「手动点提交」
+                        if (autoSubmit && !autoRetried && s.error.isBlank()) {
+                            autoRetried = true
+                            submit()
+                        }
                     },
                     onError = { t ->
                         statusText = if (isEdit) {
@@ -167,6 +290,7 @@ class PostEditorPage(
                 chip.isClickable = true
                 chip.setOnClickListener {
                     categoryId = if (categoryId == id) "" else id
+                    scheduleSave()
                     render()
                 }
                 val lp = LinearLayout.LayoutParams(
@@ -214,6 +338,18 @@ class PostEditorPage(
         val tip = Ui.text(host, tipText, Theme.smallSize - 1, Theme.muted)
         tip.setPadding(0, dpD(8f), 0, 0)
         body.addView(tip)
+
+        // 自动保存是底噪，这个按钮用于「明确想存一下」的场景（比如要先切出去查资料）
+        val save = Ui.text(host, "存入草稿箱", Theme.smallSize + 1, Theme.ink, bold = true, gravity = Gravity.CENTER)
+        save.setPadding(0, dpD(10f), 0, dpD(10f))
+        save.background = Ui.card(host, stroke = true, fill = false)
+        save.isClickable = true
+        save.setOnClickListener { saveDraftNow() }
+        val saveLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        saveLp.topMargin = dpD(10f)
+        body.addView(save, saveLp)
         chrome()
     }
 
@@ -260,6 +396,9 @@ class PostEditorPage(
                 submitting = false
                 statusText = result.message
                 if (result.ok) {
+                    posted = true
+                    draftHandler.removeCallbacks(draftTask)
+                    DraftStore.remove(draftKey)
                     if (!isEdit) messageInput.setText("")
                     val back = onPosted
                     if (back != null) back() else {
@@ -267,16 +406,23 @@ class PostEditorPage(
                         host.pop()
                     }
                 } else {
+                    // 站点退回（无权限、字数超限等）：正文照样备份进草稿箱，改完能直接重试
+                    saveDraft(force = true, failure = result.message)
+                    if (DraftStore.count() > 0) {
+                        statusText = result.message + "\n内容已存入草稿箱，改好后可直接再提交。"
+                    }
                     render()
                 }
             },
             onError = { t ->
                 submitting = false
-                statusText = if (isEdit) {
+                val base = if (isEdit) {
                     "保存失败：" + (t.message ?: "网络异常")
                 } else {
                     "提交失败：" + (t.message ?: "网络异常")
                 }
+                val backup = saveDraft(force = true, failure = base)
+                statusText = if (backup) base + "\n内容已存入草稿箱（失败待重试），网络恢复后点开草稿箱再提交即可。" else base
                 render()
             }
         )
@@ -313,32 +459,55 @@ class PostEditorPage(
     }
 
     override fun onBack(): Boolean {
-        // 改动过内容才二次确认，避免误触返回丢草稿。
+        // 改动过内容才二次确认，避免误触返回。
         // 编辑页一进来就带着原文，所以要和进入时的快照比，不能只看「非空」。
         val bodyNow = messageInput.text?.toString().orEmpty()
         val subjectNow = subjectInput.text?.toString().orEmpty()
         val changed = bodyNow != initialBody || (showSubject && subjectNow != initialSubject)
         if (!changed) return false
-        confirmDiscard()
+        // 确认框弹出前先落盘：之后不管怎么选，用户敲的字都已经在草稿箱里
+        draftHandler.removeCallbacks(draftTask)
+        val saved = saveDraft()
+        confirmDiscard(saved)
         return true
     }
 
-    private fun confirmDiscard() {
+    private fun confirmDiscard(saved: Boolean) {
         val view = Ui.column(host)
         view.setPadding(dpD(4f), dpD(10f), dpD(4f), 0)
-        view.addView(Ui.text(host, "已输入的内容会丢失，确认离开？", Theme.smallSize + 1, Theme.secondary))
+        val msg = if (saved) {
+            "内容已自动存入草稿箱，随时可以回来接着写。"
+        } else {
+            "当前内容为空，离开不会留下草稿。"
+        }
+        view.addView(Ui.text(host, msg, Theme.smallSize + 1, Theme.secondary))
         val row = Ui.row(host)
-        val yes = Ui.text(host, "离开", Theme.smallSize + 1, Theme.ink, bold = true)
+        val yes = Ui.text(host, if (saved) "离开" else "直接离开", Theme.smallSize + 1, Theme.ink, bold = true)
         yes.setPadding(0, dpD(10f), 0, 0)
         yes.isClickable = true
         yes.setOnClickListener { host.pop() }
         val no = Ui.text(host, "继续编辑", Theme.smallSize + 1, Theme.muted)
         no.setPadding(dpD(20f), dpD(10f), 0, 0)
         no.isClickable = true
-        no.setOnClickListener { clearBody(); render() }
+        no.setOnClickListener {
+            clearBody()
+            render()
+        }
         row.addView(yes)
         row.addView(Ui.spacer(host, 1f), LinearLayout.LayoutParams(0, 1, 1f))
         row.addView(no)
+        if (saved) {
+            val del = Ui.text(host, "删掉草稿", Theme.smallSize + 1, Theme.alert)
+            del.setPadding(dpD(20f), dpD(10f), 0, 0)
+            del.isClickable = true
+            del.setOnClickListener {
+                DraftStore.remove(draftKey)
+                initialBody = messageInput.text?.toString().orEmpty()
+                initialSubject = subjectInput.text?.toString().orEmpty()
+                host.pop()
+            }
+            row.addView(del)
+        }
         view.addView(row)
         clearBody()
         body.addView(view)

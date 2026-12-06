@@ -4,14 +4,23 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.content.Context
+import android.text.InputType
+import android.text.Spannable
+import android.text.SpannableString
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.marvis.hipda.data.BlockStore
 import com.marvis.hipda.data.OfflineStore
 import com.marvis.hipda.data.Prefs
+import com.marvis.hipda.data.ReadPosStore
 import com.marvis.hipda.model.Block
 import com.marvis.hipda.model.PostItem
 import com.marvis.hipda.model.PostPage
@@ -26,6 +35,9 @@ import com.marvis.hipda.util.Async
 import com.marvis.hipda.util.AttachmentDownload
 import com.marvis.hipda.util.AttachmentFile
 import com.marvis.hipda.util.ImageLoader
+import com.marvis.hipda.util.TextHit
+import com.marvis.hipda.util.ThreadExporter
+import com.marvis.hipda.util.ToolRow
 
 /** 帖子正文 */
 class ThreadDetailPage(
@@ -55,6 +67,28 @@ class ThreadDetailPage(
     private var pullRefreshing = false
     /** 下拉刷新失败的一句话提示，成功则清空 */
     private var pullFailTip = ""
+    /** 已渲染的工具行视图（只看 / 搜索 / 跳转 / 导出 / 屏蔽） */
+    private var toolRowView: View? = null
+    /** 建工具行时的开关快照：从设置页改完返回，配置对不上就就地重建这一行 */
+    private var toolRowFlags: Map<String, Boolean> = emptyMap()
+
+    // ── 只看某人 / 页内搜索 / 楼层跳转 / 整帖导出 ──────────────────
+    // 全部是「本地视图状态」，不写盘、不改站点数据：退出帖子即失效，下次进来是干净的阅读态。
+
+    /** 只看某人：uid 优先，没有 uid 的老帖子退回按作者名比对；两者都空表示不筛选 */
+    private var onlyUid = ""
+    private var onlyName = ""
+    /** 屏蔽规则命中的楼层是否折叠（false = 用户点了「显示全部」，只影响本次阅读） */
+    private var hideBlocked = true
+    /** 页内搜索词：非空时正文里高亮并统计命中 */
+    private var searchWord = ""
+    /** 待跳转的楼层号：跨页跳转时先载入估算页，渲染完成后逐页校正 */
+    private var pendingFloor = 0
+    private var floorHops = 0
+    /** 待滚动的楼层 pid：目标楼还在分批渲染时先记着，渲染到位再滚 */
+    private var pendingScrollPid = ""
+    /** 导出进行中的对话框（用于把「第 N / M 页」写进提示文案） */
+    private var exportDlg: android.app.AlertDialog? = null
 
     /**
      * 本帖楼主身份：先取跳转来源带过来的（列表 / 收藏里的作者名与 id），
@@ -71,6 +105,29 @@ class ThreadDetailPage(
     /** 站点也没给出含该楼的那页时，退回普通第一页，只退一次 */
     private var focusMissed = false
 
+    /**
+     * 上次读到的位置（「记录浏览的楼层」开着、且不是从提醒点进来时才有值）。
+     * 只作两用：给 pendingFocus 提供目标楼层、以及判断能不能直接读本地缓存那一页。
+     */
+    private val resumePos: ReadPosStore.Pos? =
+        if (focusPid.isBlank() && Prefs.rememberFloor) ReadPosStore.get(tid) else null
+
+    /** 本次要定位的楼层 pid：提醒定位与「上次读到这」共用同一套定位流程 */
+    private var targetPid: String = focusPid.ifBlank { resumePos?.pid.orEmpty() }
+
+    /** 楼层卡片与 pid 的对照表，用来算「现在屏幕最上面是哪一楼」 */
+    private val floorViews = ArrayList<Pair<String, View>>()
+    /** 正在定位（目标楼层还没滚到屏首）：期间不记录位置，免得把第一屏当成上次读到的位置 */
+    private var locating = false
+    /** 已在排队等落盘的位置 */
+    private var posPid = ""
+    private var posPage = 0
+    private val posSave = Runnable {
+        if (Prefs.rememberFloor && posPid.isNotBlank()) {
+            ReadPosStore.save(tid, posPid, posPage)
+        }
+    }
+
     /** 顶栏标题：显示帖子标题，字数超出时顶栏自己收成「…」，点一下可下拉展开全文 */
     override val title: String
         get() = data?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle
@@ -80,6 +137,11 @@ class ThreadDetailPage(
         get() = title
 
     init {
+        // 从提醒点进来优先认提醒里的楼；普通打开则按「记录浏览的楼层」回到上次读到的那一楼
+        if (focusPid.isBlank() && resumePos != null) {
+            pendingFocus = resumePos.pid
+            locating = true
+        }
         load(1)
     }
 
@@ -87,8 +149,15 @@ class ThreadDetailPage(
         if (loading) return
         // 离线包优先：出门前缓存过的帖子先拿本地正文秒开，断网也照样能看。
         // 下拉刷新（force）才联网取最新内容，避免每次点开都白等一次请求。
-        if (!force && pendingFocus.isBlank()) {
-            val cached = OfflineStore.loadPage(tid, target)
+        if (!force) {
+            // 只从提醒定位时不看离线包（提醒里的楼可能不在本地缓存里）；
+            // 按「上次读到这」恢复时，只要缓存那一页里正好有这层楼，就直接用本地内容秒开并定位。
+            val cached = when {
+                pendingFocus.isBlank() -> OfflineStore.loadPage(tid, target)
+                resumePos != null -> OfflineStore.loadPage(tid, resumePos.page)
+                    ?.takeIf { c -> c.posts.any { it.postId == targetPid } }
+                else -> null
+            }
             if (cached != null && cached.posts.isNotEmpty()) {
                 loading = false
                 errorText = null
@@ -101,6 +170,8 @@ class ThreadDetailPage(
                 if (cached.opAuthor.isNotBlank()) opAuthor = cached.opAuthor
                 offlineAt = OfflineStore.pageAt(tid, cached.page)
                 pullFailTip = ""
+                // 本地这一页已经含着要定位的楼，后续刷新不必再走站点「定位」地址
+                if (resumePos != null && cached.posts.any { it.postId == targetPid }) pendingFocus = ""
                 focusView = null
                 focusScrolled = false
                 render()
@@ -180,6 +251,9 @@ class ThreadDetailPage(
             chrome()
             return
         }
+        // 整页载入失败：楼层跳转的估算状态一并作废，否则下次成功载入会拿旧目标乱跳
+        pendingFloor = 0
+        floorHops = 0
         needVerify = t is CfChallengeException
         errorText = when (t) {
             is CfChallengeException -> "站点要求 Cloudflare 验证，验证一次即可正常浏览。"
@@ -198,6 +272,10 @@ class ThreadDetailPage(
 
     private fun render() {
         clearBody()
+        // 每次重建视图都要重新排队定位：楼层卡片是新建的，旧的 view 引用全部作废
+        floorViews.clear()
+        pendingScrollPid = ""
+        locating = targetPid.isNotBlank()
         val current = data ?: return
         if (current.posts.isEmpty()) {
             body.addView(
@@ -214,6 +292,9 @@ class ThreadDetailPage(
         // 首屏先上两楼，其余分批补：一页 20 楼时一次性建出所有卡片要几十到上百毫秒，
         // 期间屏幕是空白的。先渲染 2 楼能立刻看到内容，剩余按 3 楼一批补齐。
         val token = ++renderToken
+        // 工具行固定在最上方：只看 / 搜索 / 跳转 / 导出 / 屏蔽。
+        // 墨水屏没有动效，入口必须一进页面就看得到，所以不放长按菜单里当唯一入口。
+        body.addView(toolBar())
         // 正文来自离线包：明确标一行，避免用户以为看到的是最新回帖
         if (offlineAt > 0L) {
             body.addView(
@@ -231,18 +312,62 @@ class ThreadDetailPage(
                     .apply { setPadding(0, 0, 0, dpD(8f)) }
             )
         }
-        if (focusPid.isNotBlank() && current.posts.any { it.postId == focusPid }) {
+        // 定位提示：从提醒进来是「提醒里的那一楼」，从浏览记录恢复是「上次读到的那一楼」
+        val hitPost = if (targetPid.isNotBlank()) current.posts.firstOrNull { it.postId == targetPid } else null
+        if (hitPost != null) {
+            val tip = if (focusPid.isNotBlank()) {
+                "已定位到提醒里的那一楼"
+            } else {
+                "已回到上次读到的地方 · 第 " + hitPost.floor + " 楼　·　往下接着看"
+            }
             body.addView(
-                Ui.text(host, "已定位到提醒里的那一楼", Theme.smallSize, Theme.muted)
+                Ui.text(host, tip, Theme.smallSize, Theme.muted)
                     .apply { setPadding(0, 0, 0, dpD(8f)) }
             )
         }
-        for (post in current.posts.take(2)) {
+        // 筛选/搜索/折叠统计条：有筛选就常驻一行，点一下能就地取消条件
+        val ft = filterTip()
+        if (ft.isNotBlank()) {
+            val tv = Ui.text(host, ft, Theme.smallSize, Theme.ink, bold = true)
+            tv.setPadding(dpD(10f), dpD(7f), dpD(10f), dpD(7f))
+            tv.background = Ui.card(host, stroke = true, fill = false)
+            tv.isClickable = true
+            tv.setOnClickListener { filterActions() }
+            body.addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dpD(8f) }
+            )
+        }
+        // 定位到的那一楼即使被折叠也要显示出来，否则「回到上次位置」会静默失效
+        val shown = current.posts.filter {
+            passFilter(it) || (targetPid.isNotBlank() && it.postId == targetPid)
+        }
+        if (shown.isEmpty()) {
+            // 有筛选条件的页常常整页都是「非楼主」或「已屏蔽」：此时最有用的是接着翻，
+            // 而不是让用户手动点翻页键；没有筛选条件才是异常，给「显示全部」兜底
+            val canSkip = page < lastPage && (onlyActive() || (hideBlocked && BlockStore.total() > 0))
+            if (canSkip) {
+                body.addView(
+                    noticeView("这一页没有符合筛选的楼层（第 " + page + " / " + lastPage + " 页）。", "看下一页") {
+                        load(page + 1)
+                    }
+                )
+            } else {
+                body.addView(
+                    noticeView("这一页的楼层都被筛选或屏蔽规则藏起来了。", "显示全部") { showAllFloors() }
+                )
+            }
+            chrome()
+            return
+        }
+        for (post in shown.take(2)) {
             body.addView(postView(post))
         }
         chrome()
         maybeFocusScroll()
-        appendRest(token, current.posts.drop(2), 0)
+        appendRest(token, shown.drop(2), 0)
     }
 
     /** 定位楼层渲染出来后滚到屏首；只在首次生效，之后用户自己翻页 */
@@ -250,7 +375,47 @@ class ThreadDetailPage(
         if (focusScrolled) return
         val v = focusView ?: return
         focusScrolled = true
+        // 目标楼已经就位，从这里开始「读到哪」才是有效位置
+        locating = false
         scrollToView(v)
+    }
+
+    /**
+     * 记下「现在屏幕最上面是哪一楼」。
+     * 翻屏时会被连续调用，所以只更新待落盘的值并延迟写一次，不每次都写盘。
+     */
+    private fun touchReadPos() {
+        if (!Prefs.rememberFloor) return
+        // 还在定位途中：此刻屏首是第一楼，记下去会把上次的位置冲掉
+        if (locating) return
+        if (data == null) return
+        val pid = topVisiblePid() ?: return
+        if (pid == posPid && page == posPage) return
+        posPid = pid
+        posPage = page
+        body.removeCallbacks(posSave)
+        body.postDelayed(posSave, 400L)
+    }
+
+    /** 屏首那一楼：在所有已渲染的楼层卡片里，取相对 body 顶部不超过当前滚动位置的最后一楼 */
+    private fun topVisiblePid(): String? {
+        if (floorViews.isEmpty()) return null
+        val limit = scroller.scrollY + dpD(4f)
+        var pid: String? = null
+        for ((p, v) in floorViews) {
+            if (v.top <= limit) pid = p else break
+        }
+        return pid ?: floorViews.first().first
+    }
+
+    override fun onScrolled(y: Int, oldY: Int) {
+        touchReadPos()
+    }
+
+    /** 离开帖子页：还没落盘的位置立即写掉，翻完就退也不会丢 */
+    override fun onLeave() {
+        body.removeCallbacks(posSave)
+        posSave.run()
     }
 
     /** 分批补齐剩余楼层；代次变化（重新载入 / 离开本页）后自动停止 */
@@ -264,6 +429,7 @@ class ThreadDetailPage(
         for (i in from until end) body.addView(postView(rest[i]))
         chrome()
         maybeFocusScroll()
+        flushPendingScroll()
         if (end >= rest.size) appendFooter() else body.postDelayed({ appendRest(token, rest, end) }, 16L)
     }
 
@@ -291,6 +457,18 @@ class ThreadDetailPage(
             ).apply { setPadding(0, dpD(6f), 0, dpD(2f)) }
         )
         chrome()
+        // 一页渲染完再登记阅读位置：布局完成才知道每层卡片的实际高度；
+        // 顺带兜住「目标楼不在本页」的情况（楼层被删或站点没返回），别再一直等定位
+        body.post {
+            locating = false
+            // 定位只做一次：这一页已把用户送到位置，之后下拉刷新、翻页都不再往回跳
+            targetPid = ""
+            touchReadPos()
+            // 分批渲染可能还没轮到目标楼，这里补滚一次
+            flushPendingScroll()
+            // 楼层号跳转可能估值不准：楼层都铺好了再按真实楼层区间校正（必要时前后翻一页）
+            locatePendingFloor()
+        }
     }
 
     /** 打开回帖编辑器（菜单页的「回帖」也走这里） */
@@ -333,6 +511,8 @@ class ThreadDetailPage(
         val items = ArrayList<String>()
         if (first) items.add("收藏本帖")
         if (post.canEdit) items.add("编辑")
+        items.add("只看此人")
+        if (post.uid.isNotBlank()) items.add("屏蔽此人")
         items.add("报告")
         items.add("回复")
         items.add("引用")
@@ -342,6 +522,13 @@ class ThreadDetailPage(
                 when (items[which]) {
                     "收藏本帖" -> toggleFavorite()
                     "编辑" -> startEdit(post)
+                    "只看此人" -> onlyThis(post)
+                    "屏蔽此人" -> {
+                        BlockStore.addUser(post.author, post.uid)
+                        hideBlocked = true
+                        render()
+                        quickTip("已屏蔽 " + post.author.ifBlank { "该用户" } + "。可在「屏蔽」里随时取消。")
+                    }
                     "报告" -> openReport(post)
                     "回复" -> startReply(post)
                     else -> startQuote(post)
@@ -516,6 +703,496 @@ class ThreadDetailPage(
         return "[quote]" + head + "\n" + postText(post) + "\n[/quote]\n\n"
     }
 
+    // ── 只看某人 / 页内搜索 / 楼层跳转 / 整帖导出 / 屏蔽折叠 ─────────────
+
+    /**
+     * 顶部工具行：只看 / 搜索 / 跳转 / 导出 / 屏蔽 五个入口平铺，等分宽度，墨水屏上一眼能点到。
+     * 哪个按钮显示由设置页的五个独立开关决定（默认只开前三个），全关时整行不占地方。
+     */
+    private fun toolBar(): View {
+        val row = Ui.row(host)
+        val flags = Prefs.toolFlags()
+        val keys = ToolRow.visibleKeys(flags)
+        toolRowView = row
+        toolRowFlags = flags
+        if (keys.isEmpty()) {
+            row.setPadding(0, 0, 0, 0)
+            row.visibility = View.GONE
+            return row
+        }
+        row.setPadding(0, 0, 0, dpD(8f))
+        val only = onlyActive()
+        keys.forEachIndexed { index, key ->
+            val last = index == keys.size - 1
+            when (key) {
+                ToolRow.ONLY -> row.addView(
+                    toolBtn(if (only) "取消只看" else "只看楼主", last) {
+                        if (only) clearOnly() else onlyOp()
+                    }
+                )
+                ToolRow.SEARCH -> row.addView(
+                    toolBtn(if (searchWord.isBlank()) "搜索" else "搜索·" + hitTotal(), last) { askSearch() }
+                )
+                ToolRow.JUMP -> row.addView(toolBtn("跳转", last) { askJump() })
+                ToolRow.EXPORT -> row.addView(toolBtn("导出", last) { askExport() })
+                ToolRow.BLOCK -> row.addView(toolBtn("屏蔽", last) { host.push(BlockRulesPage(host)) })
+            }
+        }
+        return row
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // 页面对象还在栈里时不会重建：从设置页改完工具按钮开关返回，这里就地把这一行换掉
+        post { syncToolRow() }
+    }
+
+    /** 开关快照和当前视图不一致时重建工具行，其余内容与滚动位置原样不动 */
+    private fun syncToolRow() {
+        if (host.isFinishing || host.isDestroyed) return
+        val old = toolRowView ?: return
+        if (Prefs.toolFlags() == toolRowFlags) return
+        val parent = old.parent as? ViewGroup ?: return
+        val index = parent.indexOfChild(old)
+        if (index < 0) return
+        val params = old.layoutParams
+        val fresh = toolBar()
+        parent.removeView(old)
+        if (params != null) parent.addView(fresh, index, params) else parent.addView(fresh, index)
+    }
+
+    /** 工具按钮；last 为整行最后一个时不带右边距，避免隐藏按钮后右侧留白 */
+    private fun toolBtn(label: String, last: Boolean = false, action: () -> Unit): View {
+        val tv = Ui.text(host, label, Theme.smallSize, Theme.ink, bold = true, gravity = Gravity.CENTER)
+        tv.setPadding(dpD(2f), dpD(9f), dpD(2f), dpD(9f))
+        tv.background = Ui.card(host, stroke = true, fill = false)
+        Ui.singleLine(tv)
+        tv.isClickable = true
+        tv.setOnClickListener { action() }
+        tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            .apply { if (!last) rightMargin = dpD(5f) }
+        return tv
+    }
+
+    private fun quickTip(msg: String) {
+        if (host.isFinishing) return
+        android.app.AlertDialog.Builder(host).setMessage(msg).setPositiveButton("好", null).show()
+    }
+
+    // 只看某人
+
+    private fun onlyActive(): Boolean = onlyUid.isNotBlank() || onlyName.isNotBlank()
+
+    private fun isOnlyTarget(post: PostItem): Boolean {
+        if (onlyUid.isNotBlank() && post.uid.isNotBlank() && post.uid == onlyUid) return true
+        if (onlyName.isNotBlank() && post.author.trim().equals(onlyName.trim(), ignoreCase = true)) return true
+        return false
+    }
+
+    /** 楼主身份：优先用解析出的 opAuthor/opUid，缺失时退回 1 楼作者，再退回列表带进来的作者 */
+    private fun onlyOp() {
+        var uid = data?.opUid.orEmpty().ifBlank { opUid }
+        var name = data?.opAuthor.orEmpty().ifBlank { opAuthor }
+        if (uid.isBlank() && name.isBlank()) {
+            val first = data?.posts?.firstOrNull { it.floor == 1 } ?: data?.posts?.firstOrNull { it.op }
+            if (first != null) {
+                uid = first.uid
+                name = first.author
+            }
+        }
+        if (uid.isBlank() && name.isBlank()) {
+            quickTip("没认出楼主是谁。先下拉刷新一次再试，或长按某一楼选「只看此人」。")
+            return
+        }
+        onlyUid = uid
+        onlyName = name
+        render()
+    }
+
+    /** 长按某楼 →「只看此人」：直接按这一楼的作者过滤，不依赖楼主识别 */
+    private fun onlyThis(post: PostItem) {
+        if (post.uid.isBlank() && post.author.isBlank()) {
+            quickTip("这一楼没有作者信息，没法只看此人。")
+            return
+        }
+        onlyUid = post.uid
+        onlyName = post.author
+        render()
+    }
+
+    private fun clearOnly() {
+        onlyUid = ""
+        onlyName = ""
+        render()
+    }
+
+    private fun showAllFloors() {
+        onlyUid = ""
+        onlyName = ""
+        hideBlocked = false
+        render()
+    }
+
+    // 屏蔽折叠
+
+    private fun passFilter(post: PostItem): Boolean {
+        if (onlyActive() && !isOnlyTarget(post)) return false
+        if (!hideBlocked) return true
+        return BlockStore.hitPost(post.author, post.uid, postText(post)) == null
+    }
+
+    private fun hiddenCount(): Int {
+        val posts = data?.posts.orEmpty()
+        return posts.count { !passFilter(it) && !(targetPid.isNotBlank() && it.postId == targetPid) }
+    }
+
+    /** 筛选条文案：只有真的存在筛选条件才返回非空 */
+    private fun filterTip(): String {
+        val tips = ArrayList<String>()
+        if (onlyActive()) {
+            val who = if (onlyName.isNotBlank()) onlyName else "UID " + onlyUid
+            tips.add("只看 " + who)
+        }
+        if (searchWord.isNotBlank()) {
+            tips.add("本页搜索「" + searchWord + "」命中 " + hitTotal() + " 处 / " + hitPosts() + " 楼")
+        }
+        val hidden = hiddenCount()
+        if (hidden > 0) tips.add("已折叠 " + hidden + " 楼")
+        if (tips.isEmpty()) return ""
+        return tips.joinToString("　·　") + "　·　点此调整"
+    }
+
+    /** 筛选条点击：把当前条件下能做的动作列出来，选一个立刻生效 */
+    private fun filterActions() {
+        val labels = ArrayList<String>()
+        val runs = ArrayList<() -> Unit>()
+        if (onlyActive()) {
+            labels.add("取消只看（显示全部作者）")
+            runs.add { clearOnly() }
+        }
+        if (searchWord.isNotBlank()) {
+            if (hitPosts() > 0) {
+                labels.add("跳到下一个命中（共 " + hitPosts() + " 楼）")
+                runs.add { jumpNextHit() }
+            }
+            labels.add("清空搜索高亮")
+            runs.add { searchWord = ""; hitAtPid = ""; render() }
+        }
+        if (hiddenCount() > 0 && hideBlocked) {
+            labels.add("这次先显示被屏蔽的楼层")
+            runs.add { hideBlocked = false; render() }
+        }
+        labels.add("管理屏蔽规则（用户 / 关键词 / 版块）")
+        runs.add { host.push(BlockRulesPage(host)) }
+        labels.add("显示全部楼层")
+        runs.add { showAllFloors() }
+        android.app.AlertDialog.Builder(host)
+            .setTitle("当前筛选")
+            .setItems(labels.toTypedArray()) { _, which -> runs[which].invoke() }
+            .show()
+    }
+
+    // 页内搜索
+
+    private fun countIn(text: String): Int = TextHit.count(text, searchWord)
+
+    /** 上一次跳到的命中楼层：空串表示还没跳过，下次从第一个命中开始 */
+    private var hitAtPid: String = ""
+
+    private fun hitTotal(): Int {
+        if (searchWord.isBlank()) return 0
+        var n = 0
+        for (p in data?.posts.orEmpty()) {
+            if (!passFilter(p)) continue
+            n += countIn(postText(p))
+        }
+        return n
+    }
+
+    private fun hitPosts(): Int {
+        if (searchWord.isBlank()) return 0
+        return data?.posts.orEmpty().count { passFilter(it) && countIn(postText(it)) > 0 }
+    }
+
+    /** 有命中的楼层，按楼层顺序排好；「跳到下一个命中」照这个名单循环走 */
+    private fun hitPostList(): List<PostItem> =
+        data?.posts.orEmpty().filter { passFilter(it) && countIn(postText(it)) > 0 }
+
+    /**
+     * 循环跳到下一个命中楼层。
+     * 墨水屏一屏装不下几层楼，只给高亮不给跳转等于半个功能，
+     * 这里直接把视口滚到命中楼，并用「第几处 / 共几处」告诉用户走到哪了。
+     */
+    private fun jumpNextHit() {
+        if (searchWord.isBlank()) return
+        val hits = hitPostList()
+        if (hits.isEmpty()) {
+            quickTip("本页没有命中「" + searchWord + "」。")
+            return
+        }
+        val cur = hits.indexOfFirst { it.postId == hitAtPid }
+        val next = TextHit.nextRing(hits.size, cur)
+        val target = hits[next]
+        hitAtPid = target.postId
+        scrollToFloor(target.postId)
+        quickTip("命中 " + (next + 1) + "/" + hits.size + " · 第 " + target.floor + " 楼")
+    }
+
+    /** 正文高亮：命中词加底色，颜色取主题徽标配色，E-Ink 下是纯黑底白字，边缘锐利不糊 */
+    private fun highlight(text: String): CharSequence {
+        if (searchWord.isBlank() || text.isEmpty()) return text
+        val hits = TextHit.ranges(text, searchWord)
+        if (hits.isEmpty()) return text
+        val sp = SpannableString(text)
+        for (r in hits) {
+            sp.setSpan(
+                BackgroundColorSpan(Theme.badgeBg), r.first, r.last + 1,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            sp.setSpan(
+                ForegroundColorSpan(Theme.badgeFg), r.first, r.last + 1,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        return sp
+    }
+
+    private fun askSearch() {
+        val et = numberField("关键词", searchWord)
+        et.inputType = InputType.TYPE_CLASS_TEXT
+        android.app.AlertDialog.Builder(host)
+            .setTitle("页内搜索")
+            .setMessage("在当前页正文里标记关键词并计数；不影响站点搜索。")
+            .setView(et)
+            .setPositiveButton("搜索") { _, _ ->
+                searchWord = et.text.toString().trim()
+                hitAtPid = ""
+                render()
+                if (searchWord.isNotBlank()) {
+                    if (hitTotal() == 0) {
+                        quickTip("这一页没有「" + searchWord + "」。翻到别的页再搜一次，或先点右上角「跳转」。")
+                    } else {
+                        // 搜完直接把视口带到第一处命中，省得用户在长页里自己找底色
+                        jumpNextHit()
+                    }
+                }
+            }
+            .setNeutralButton("清空") { _, _ ->
+                searchWord = ""
+                hitAtPid = ""
+                render()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // 楼层 / 页码跳转
+
+    private fun askJump() {
+        val items = arrayOf(
+            "按楼层号跳（可跨页，共 " + lastPage + " 页）",
+            "按页码跳（1 – " + lastPage + "）"
+        )
+        android.app.AlertDialog.Builder(host)
+            .setTitle("跳转")
+            .setItems(items) { _, which ->
+                if (which == 1) {
+                    val et = numberField("页码", "")
+                    android.app.AlertDialog.Builder(host)
+                        .setTitle("跳到第几页")
+                        .setMessage("共 " + lastPage + " 页")
+                        .setView(et)
+                        .setPositiveButton("跳转") { _, _ ->
+                            val n = et.text.toString().trim().toIntOrNull()
+                            if (n == null || n < 1) quickTip("请输入 1 到 " + lastPage + " 之间的页码。")
+                            else jumpPage(n)
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                } else {
+                    val et = numberField("楼层号", "")
+                    android.app.AlertDialog.Builder(host)
+                        .setTitle("跳到第几楼")
+                        .setMessage("输入楼层号，跨页也能跳。")
+                        .setView(et)
+                        .setPositiveButton("跳转") { _, _ ->
+                            val n = et.text.toString().trim().toIntOrNull()
+                            if (n == null || n < 1) quickTip("请输入大于 0 的楼层号。")
+                            else jumpFloor(n)
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            }
+            .show()
+    }
+
+    private fun numberField(hintText: String, preset: String): EditText {
+        val et = EditText(host)
+        et.hint = hintText
+        et.setText(preset)
+        et.inputType = InputType.TYPE_CLASS_NUMBER
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, Theme.bodySize.toFloat())
+        et.setPadding(dpD(12f), dpD(8f), dpD(12f), dpD(8f))
+        return et
+    }
+
+    private fun jumpPage(n: Int) {
+        val p = n.coerceIn(1, lastPage)
+        if (p == page && data != null) {
+            quickTip("已经停在第 " + p + " 页了。")
+            return
+        }
+        load(p)
+    }
+
+    /**
+     * 按楼层号跳转。
+     * 本页有这层楼就直接滚过去；没有就按站点一页的楼层数估算页码先载入，
+     * 渲染完再由 [locatePendingFloor] 比较真实楼层区间校正（估算不准最多前后翻几页，不会乱跳）。
+     */
+    private fun jumpFloor(n: Int) {
+        val posts = data?.posts.orEmpty()
+        val exact = posts.firstOrNull { it.floor == n }
+        if (exact != null) {
+            // 目标楼被「只看」或屏蔽规则藏起来了：先放开条件再滚，否则用户只会看到「没反应」
+            if (!passFilter(exact)) {
+                onlyUid = ""
+                onlyName = ""
+                hideBlocked = false
+                render()
+                quickTip("第 " + n + " 楼原先被筛掉，已临时放开筛选条件。")
+            }
+            scrollToFloor(exact.postId)
+            return
+        }
+        val perPage = if (posts.size >= 5) posts.size else 20
+        val guess = (((n - 1) / perPage) + 1).coerceIn(1, lastPage)
+        pendingFloor = n
+        floorHops = 0
+        if (guess == page && data != null) {
+            pendingFloor = 0
+            quickTip("本页没有第 " + n + " 楼，可能该楼已被删除。")
+            return
+        }
+        load(guess)
+    }
+
+    /** 每批楼层渲染完调一次：待跳转楼层到位就滚过去，没到位就按真实楼层区间前后修正一页 */
+    private fun locatePendingFloor() {
+        val want = pendingFloor
+        if (want <= 0) return
+        val posts = data?.posts.orEmpty()
+        if (posts.isEmpty()) {
+            pendingFloor = 0
+            return
+        }
+        posts.firstOrNull { it.floor == want }?.let {
+            pendingFloor = 0
+            floorHops = 0
+            scrollToFloor(it.postId)
+            return
+        }
+        if (floorHops >= 3) {
+            pendingFloor = 0
+            floorHops = 0
+            quickTip("没有找到第 " + want + " 楼，可能已被删除。")
+            return
+        }
+        val min = posts.minOf { p -> p.floor }
+        val max = posts.maxOf { p -> p.floor }
+        floorHops++
+        when {
+            want > max && page < lastPage -> load(page + 1)
+            want < min && page > 1 -> load(page - 1)
+            else -> {
+                pendingFloor = 0
+                floorHops = 0
+                quickTip("没有找到第 " + want + " 楼，可能已被删除。")
+            }
+        }
+    }
+
+    /**
+     * 滚到指定楼层。
+     * 楼层卡片是每批 3 楼补出来的，目标楼可能还在排队：这时先记下来，
+     * 由 [flushPendingScroll] 在后续批次里补滚，避免「跳了却说没渲染出来」。
+     */
+    private fun scrollToFloor(pid: String) {
+        val v = floorViews.firstOrNull { it.first == pid }?.second
+        if (v == null) {
+            pendingScrollPid = pid
+            return
+        }
+        pendingScrollPid = ""
+        locating = false
+        scrollToView(v)
+        touchReadPos()
+    }
+
+    /** 待滚动楼层补滚一次；没轮到就继续等下一批 */
+    private fun flushPendingScroll() {
+        val pid = pendingScrollPid
+        if (pid.isBlank()) return
+        val v = floorViews.firstOrNull { it.first == pid }?.second ?: return
+        pendingScrollPid = ""
+        locating = false
+        scrollToView(v)
+        touchReadPos()
+    }
+
+    // 整帖导出
+
+    private fun askExport() {
+        val title = data?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle
+        val items = arrayOf("导出为 Markdown（.md，带链接与图片地址）", "导出为纯文本（.txt，阅读器友好）")
+        android.app.AlertDialog.Builder(host)
+            .setTitle("导出整帖")
+            .setMessage("会把全帖 " + lastPage + " 页逐页抓下来，存到「下载/HiPDA」。")
+            .setItems(items) { _, which ->
+                startExport(title, if (which == 0) ThreadExporter.FMT_MD else ThreadExporter.FMT_TXT)
+            }
+            .show()
+    }
+
+    private fun startExport(title: String, format: Int) {
+        if (ThreadExporter.running) {
+            quickTip("已经有一个导出在跑了，等它结束再说。")
+            return
+        }
+        val dlg = android.app.AlertDialog.Builder(host)
+            .setTitle("导出整帖")
+            .setMessage("正在准备…")
+            .setCancelable(false)
+            .setNegativeButton("后台进行", null)
+            .setNeutralButton("取消导出") { _, _ ->
+                ThreadExporter.cancel()
+            }
+            .create()
+        exportDlg = dlg
+        dlg.show()
+        ThreadExporter.start(
+            app = host.applicationContext,
+            tid = tid,
+            title = title,
+            format = format,
+            onProgress = { done, total ->
+                val d = exportDlg ?: return@start
+                if (d.isShowing) d.setMessage("正在导出第 " + done + " / " + total + " 页…")
+            },
+            onDone = { ok, message ->
+                val d = exportDlg
+                exportDlg = null
+                if (d != null && d.isShowing) d.dismiss()
+                android.app.AlertDialog.Builder(host)
+                    .setTitle(if (ok) "导出完成" else "导出失败")
+                    .setMessage(message)
+                    .setPositiveButton("好", null)
+                    .show()
+            }
+        )
+    }
+
     private fun postView(post: PostItem): View {
         val wrapper = Ui.column(host)
         wrapper.layoutParams = LinearLayout.LayoutParams(
@@ -523,7 +1200,7 @@ class ThreadDetailPage(
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dpD(10f) }
 
-        val focus = focusPid.isNotBlank() && post.postId == focusPid
+        val focus = targetPid.isNotBlank() && post.postId == targetPid
         if (focus) focusView = wrapper
 
         val card = Ui.column(host)
@@ -554,7 +1231,7 @@ class ThreadDetailPage(
         if (focus) {
             val gap = View(host)
             head.addView(gap, LinearLayout.LayoutParams(dpD(6f), 1))
-            head.addView(Ui.badge(host, "提醒楼层"))
+            head.addView(Ui.badge(host, if (focusPid.isNotBlank()) "提醒楼层" else "上次位置"))
         }
         head.addView(Ui.spacer(host))
         val meta = Ui.text(
@@ -627,13 +1304,14 @@ class ThreadDetailPage(
             showPostMenu(post)
             true
         }
+        floorViews.add(post.postId to wrapper)
         return wrapper
     }
 
     private fun blockView(block: Block): View? {
         return when (block) {
             is Block.Text -> {
-                val tv = Ui.text(host, block.text, Theme.bodySize, Theme.body)
+                val tv = Ui.text(host, highlight(block.text), Theme.bodySize, Theme.body)
                 tv.setPadding(0, dpD(2f), 0, dpD(4f))
                 // 不设 setTextIsSelectable：可选择的 TextView 会把长按吞掉去做选区，
                 // 长按菜单就永远弹不出来。需要复制的内容走「引用」进编辑器即可。
@@ -643,7 +1321,7 @@ class ThreadDetailPage(
                 val box = Ui.row(host)
                 box.setPadding(0, dpD(4f), 0, dpD(6f))
                 box.addView(Ui.vline(host, 3f, Theme.muted))
-                val tv = Ui.text(host, block.text, Theme.bodySize - 1, Theme.secondary)
+                val tv = Ui.text(host, highlight(block.text), Theme.bodySize - 1, Theme.secondary)
                 tv.setPadding(dpD(10f), dpD(4f), 0, dpD(4f))
                 box.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 box

@@ -9,6 +9,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import com.marvis.hipda.BuildConfig
+import com.marvis.hipda.data.BlockStore
+import com.marvis.hipda.data.DraftStore
 import com.marvis.hipda.data.Forums
 import com.marvis.hipda.data.MessageCenter
 import com.marvis.hipda.data.Prefs
@@ -168,9 +170,11 @@ class MenuPage(host: MainActivity) : ScrollPage(host) {
         body.addView(item("我的收藏", "") { host.push(FeedListPage.myFavorites(host)) })
         body.addView(item("搜索", "按标题") { askSearch() })
         body.addView(item("高级搜索", "作者 · 版块 · 时间") { host.push(AdvancedSearchPage(host)) })
+        body.addView(item("屏蔽规则", BlockStore.summary()) { host.push(BlockRulesPage(host)) })
 
         body.addView(sectionLabel("发帖"))
         body.addView(item("发表新帖", "") { chooseBoard() })
+        body.addView(item("草稿箱", draftLabel()) { host.push(DraftBoxPage(host)) })
         body.addView(item("回帖", "在帖子页") {
             if (host.top is ThreadDetailPage) {
                 (host.top as ThreadDetailPage).startReply()
@@ -379,6 +383,13 @@ class MenuPage(host: MainActivity) : ScrollPage(host) {
         if (minutes <= 0) return "只在打开时刷新"
         val span = if (minutes < 60) minutes.toString() + " 分钟" else (minutes / 60).toString() + " 小时"
         return if (Prefs.msgNotify) "每 " + span + " · 通知开" else "每 " + span + " · 通知关"
+    }
+
+    private fun draftLabel(): String {
+        val failed = DraftStore.failedCount()
+        val total = DraftStore.count()
+        if (total == 0) return "空"
+        return if (failed > 0) total.toString() + " 条 · " + failed + " 条待重试" else total.toString() + " 条"
     }
 
     private fun askMsgPoll() {

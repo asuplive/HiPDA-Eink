@@ -30,6 +30,8 @@ object OfflineFetcher {
         val pages: Int = 0,
         val images: Int = 0,
         val failed: Int = 0,
+        /** 已有完整离线包、这次直接跳过的篇数（续传时不让用户白等） */
+        val skipped: Int = 0,
         /** 正在处理的帖子标题，用于进度提示 */
         val current: String = "",
         /** 结束后的结果说明 */
@@ -68,16 +70,17 @@ object OfflineFetcher {
      * 开始缓存：先抓收藏列表的全部分页拿到所有帖子，再逐帖抓正文。
      *
      * @param allPages true 时把每个帖子的所有页都存下来；false 只存第一页（更快，播放量少）
+     * @param refresh true 时忽略已有离线包、整份重抓（帖子有更新时用）
      * @param onDone 结束回调（主线程），带最终统计
      */
-    fun start(allPages: Boolean, onDone: ((State) -> Unit)? = null) {
+    fun start(allPages: Boolean, refresh: Boolean = false, onDone: ((State) -> Unit)? = null) {
         if (running) return
         running = true
         cancelled = false
         publish(State(running = true, current = "读取收藏列表…"))
         work.execute {
             val result = try {
-                job(allPages)
+                job(allPages, refresh)
             } catch (t: Throwable) {
                 state.copy(message = "缓存中断：" + (t.message ?: t.javaClass.simpleName))
             }
@@ -94,7 +97,7 @@ object OfflineFetcher {
     }
 
     /** 后台线程跑：抓全部收藏 → 逐帖正文 → 图片 */
-    private fun job(allPages: Boolean): State {
+    private fun job(allPages: Boolean, refresh: Boolean): State {
         // 1) 收藏列表分页拿全量 tid+标题
         val seen = LinkedHashMap<String, String>()
         var last = 1
@@ -122,16 +125,40 @@ object OfflineFetcher {
         var pages = 0
         var images = 0
         var failed = 0
+        var skipped = 0
         publish(state.copy(running = true, total = threads.size, current = ""))
 
         for ((tid, title) in threads) {
             if (cancelled) break
-            publish(state.copy(done = done, total = threads.size, current = title, pages = pages, images = images, failed = failed))
+            // 断点续传：上一轮已经存过、并且页数齐全的帖子直接跳过，
+            // 收藏夹几十篇时重复抓一遍既费流量也费时间
+            if (!refresh && alreadyOffline(tid, allPages)) {
+                done++
+                skipped++
+                publish(
+                    state.copy(
+                        done = done, total = threads.size, current = title,
+                        pages = pages, images = images, failed = failed, skipped = skipped
+                    )
+                )
+                continue
+            }
+            publish(
+                state.copy(
+                    done = done, total = threads.size, current = title,
+                    pages = pages, images = images, failed = failed, skipped = skipped
+                )
+            )
             var pageNo = 1
             var threadFailed = false
             while (!cancelled) {
                 val url = HiUrls.threadDetail(tid, pageNo)
-                val html = fetch(url)
+                // 单页失败先重试一次，再判这一篇失败；移动网络抖动不该整篇丢
+                var html = fetch(url)
+                if (html == null) {
+                    runCatching { Thread.sleep(400L) }
+                    html = fetch(url)
+                }
                 val parsed = if (html == null) null else
                     runCatching { HiApi.threadDetailFromHtml(html, url, tid, "", "") }.getOrNull()
                 if (parsed == null || parsed.posts.isEmpty()) {
@@ -148,13 +175,19 @@ object OfflineFetcher {
             }
             if (threadFailed) failed++
             done++
-            publish(state.copy(done = done, total = threads.size, pages = pages, images = images, failed = failed))
+            publish(
+                state.copy(
+                    done = done, total = threads.size, pages = pages,
+                    images = images, failed = failed, skipped = skipped
+                )
+            )
         }
 
         val msg = if (cancelled) {
             "已取消 · 已存 " + done + "/" + threads.size + " 篇"
         } else {
-            "已缓存 " + (threads.size - failed) + " 篇 · " + pages + " 页 · " + images + " 张图" +
+            "已缓存 " + (threads.size - failed - skipped) + " 篇 · " + pages + " 页 · " + images + " 张图" +
+                (if (skipped > 0) " · " + skipped + " 篇此前已存" else "") +
                 (if (failed > 0) " · " + failed + " 篇失败" else "")
         }
         return State(
@@ -164,9 +197,25 @@ object OfflineFetcher {
             pages = pages,
             images = images,
             failed = failed,
+            skipped = skipped,
             current = "",
             message = msg
         )
+    }
+
+    /**
+     * 判断某帖是否已经有可用的离线包。
+     *
+     * <p>只读第一页离线包的高优先级：一篇都没存过 → 必抓；
+     * 存过时再看范围：只存第一页的任务，第一页在就算齐；全部页的任务，
+     * 还要离线页数不少于帖子自己的总页数，否则仍要补抓。</p>
+     */
+    private fun alreadyOffline(tid: String, allPages: Boolean): Boolean {
+        if (OfflineStore.pageAt(tid, 1) <= 0L) return false
+        if (!allPages) return true
+        val first = OfflineStore.loadPage(tid, 1) ?: return false
+        val need = first.lastPage.coerceAtLeast(1)
+        return OfflineStore.cachedPages(tid) >= need
     }
 
     /** 一页里的图片并发 3 路下载，返回实际新存下的张数 */
