@@ -14,6 +14,7 @@ import com.marvis.hipda.ui.Theme
 import com.marvis.hipda.ui.Ui
 import com.marvis.hipda.ui.dpD
 import com.marvis.hipda.util.Async
+import com.marvis.hipda.util.BoardFilter
 import org.jsoup.Jsoup
 
 /**
@@ -29,6 +30,10 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
     private var syncTip = ""
     /** 本次浏览里临时展开被屏蔽的版块（不进设置，退出首页即恢复折叠） */
     private var showBlocked = false
+    /** 板块显隐快照：设置页改完返回时与当前值比对，变了才重建列表 */
+    private var boardFlags: Map<String, Boolean> = emptyMap()
+    private var boardTotal = 0
+    private var boardVisible = 0
 
     override val title: String = "HiPDA"
 
@@ -122,6 +127,12 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
     private fun render() {
         clearBody()
         body.addView(headerBar())
+        // 板块管理：默认只显示 Discovery / Buy & Sell 交易服务区 / Geek Talks · 奇客怪谈，
+        // 其余在「设置 → 板块管理」里逐个打开；这里按当前显隐快照过滤。
+        val flags = Prefs.forumFlags(Forums.ALL.map { it.fid })
+        boardFlags = flags
+        boardTotal = Forums.ALL.size
+        boardVisible = BoardFilter.visibleCount(Forums.ALL.map { it.fid }, flags)
         // 屏蔽的版块默认折起来：首页板块不多，但被屏蔽的往往是常逛之外的噪音源，
         // 折成一行「已屏蔽 N 个」既能减少误点，也保留恢复入口
         var hiddenBoards = 0
@@ -130,11 +141,21 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
                 showBlocked || BlockStore.forumHit(it.fid, it.name) == null
             }
             if (!showBlocked) hiddenBoards += list.size - rows.size
-            if (rows.isEmpty()) continue
+            val shown = rows.filter { flags[it.fid] ?: BoardFilter.defaultOf(it.fid) }
+            if (shown.isEmpty()) continue
             body.addView(groupHeader(name))
-            for (forum in rows) {
+            for (forum in shown) {
                 body.addView(forumRow(forum))
             }
+        }
+        if (boardVisible == 0) {
+            body.addView(
+                Ui.text(
+                    host,
+                    "首页板块已全部隐藏。设置 → 板块管理里打开需要的板块即可。",
+                    Theme.smallSize, Theme.ink, bold = true
+                ).apply { setPadding(dpD(6f), dpD(14f), dpD(6f), dpD(10f)) }
+            )
         }
         if (hiddenBoards > 0 || showBlocked) {
             val txt = if (showBlocked) {
@@ -170,7 +191,12 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
     private fun headerBar(): View {
         val row = Ui.row(host)
         row.setPadding(dpD(2f), dpD(2f), dpD(2f), dpD(6f))
-        val tip = Ui.text(host, "板块与站点一致", Theme.smallSize - 1, Theme.muted)
+        val tipText = if (boardTotal > 0) {
+            "显示 " + boardVisible + " / " + boardTotal + " 个板块"
+        } else {
+            "板块与站点一致"
+        }
+        val tip = Ui.text(host, tipText, Theme.smallSize - 1, Theme.muted)
         row.addView(tip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val btn = Ui.text(host, "同步板块", Theme.smallSize - 1, Theme.ink, bold = true)
         btn.setPadding(dpD(8f), dpD(4f), dpD(2f), dpD(4f))
@@ -178,6 +204,20 @@ class ForumPage(host: MainActivity) : ScrollPage(host) {
         btn.setOnClickListener { syncForums(force = true) }
         row.addView(btn)
         return row
+    }
+
+    /** 从设置页返回时调用：板块管理改过显隐就重建列表，否则不动，避免丢滚动位置 */
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        post { syncBoards() }
+    }
+
+    private fun syncBoards() {
+        if (boardTotal <= 0) return
+        val flags = Prefs.forumFlags(Forums.ALL.map { it.fid })
+        if (flags == boardFlags) return
+        render()
+        chrome()
     }
 
     private fun groupHeader(text: String): View {

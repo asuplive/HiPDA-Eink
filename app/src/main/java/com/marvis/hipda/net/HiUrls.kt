@@ -14,8 +14,24 @@ object HiUrls {
     val loginFormHash: String get() = baseUrl + "logging.php?action=login"
     val loginSubmit: String get() = baseUrl + "logging.php?action=login&loginsubmit=yes&inajax=1"
 
-    fun threadList(fid: String, page: Int): String =
-        baseUrl + "forumdisplay.php?fid=" + fid + "&page=" + page
+    /**
+     * 版块帖子列表地址。
+     *
+     * <p>orderby 是站点原生支持的排序字段（取值 dateline 发表时间 / lastpost 回复时间 /
+     * replies 回复数 / views 查看数 / heats 热度，实测 2026-12 抓取 forumdisplay 相册页确认），
+     * 站点固定按该字段倒序返回，跨页一致。</p>
+     *
+     * <p>站点虽然也认 ascdesc，但实测无效：orderby=dateline&amp;ascdesc=asc 与不带 ascdesc
+     * 返回的列表完全一致（首条 tid 相同、页内顺序相同，且分页链接里也不保留 ascdesc）。
+     * 所以「正序」不能靠参数拿，由客户端按「从最后一页往前加载 + 页内倒排」实现，
+     * 这里就不带 ascdesc，免得看代码的人误以为站点支持。</p>
+     */
+    fun threadList(fid: String, page: Int, orderby: String = ""): String {
+        val sb = StringBuilder(baseUrl).append("forumdisplay.php?fid=").append(fid)
+            .append("&page=").append(page)
+        if (orderby.isNotBlank()) sb.append("&orderby=").append(orderby)
+        return sb.toString()
+    }
 
     fun threadDetail(tid: String, page: Int): String =
         baseUrl + "viewthread.php?tid=" + tid + "&page=" + page

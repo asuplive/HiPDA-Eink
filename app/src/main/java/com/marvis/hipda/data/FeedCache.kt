@@ -52,6 +52,7 @@ object FeedCache {
                     .put("author", it.author)
                     .put("time", it.time)
                     .put("info", it.info)
+                    .put("lastAt", it.lastAt)
             )
         }
         val root = JSONObject()
@@ -78,7 +79,8 @@ object FeedCache {
                         forumName = o.optString("forum"),
                         author = o.optString("author"),
                         time = o.optString("time"),
-                        info = o.optString("info")
+                        info = o.optString("info"),
+                        lastAt = o.optLong("lastAt", 0L)
                     )
                 )
             }

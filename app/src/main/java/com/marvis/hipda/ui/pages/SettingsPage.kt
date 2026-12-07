@@ -11,15 +11,18 @@ import androidx.appcompat.app.AlertDialog
 import com.marvis.hipda.data.BlockStore
 import com.marvis.hipda.data.DraftStore
 import com.marvis.hipda.data.FeedCache
+import com.marvis.hipda.data.Forums
 import com.marvis.hipda.data.OfflineStore
 import com.marvis.hipda.data.Prefs
 import com.marvis.hipda.data.ReadPosStore
+import com.marvis.hipda.model.Forum
 import com.marvis.hipda.net.HiHttp
 import com.marvis.hipda.ui.MainActivity
 import com.marvis.hipda.ui.PageKeys
 import com.marvis.hipda.ui.Theme
 import com.marvis.hipda.ui.Ui
 import com.marvis.hipda.ui.dpD
+import com.marvis.hipda.util.BoardFilter
 import com.marvis.hipda.util.OfflineFetcher
 import com.marvis.hipda.util.ToolRow
 
@@ -71,6 +74,66 @@ class SettingsPage(host: MainActivity) : ScrollPage(host) {
                 "自动下载：进帖即加载全部图片（流量大、翻页稍慢）。\n" +
                     "点击下载：图片位置显示占位，点一下才下载（推荐，省流量、开帖更快）。\n" +
                     "不显示：只保留一行图注，完全不下载图片。"
+            )
+        )
+
+        body.addView(sectionLabel("板块管理"))
+        val boardIds = Forums.ALL.map { it.fid }
+        body.addView(
+            row(
+                "恢复默认板块显示",
+                "当前 " + BoardFilter.visibleCount(boardIds, Prefs.forumFlags(boardIds)).toString() +
+                    " / " + boardIds.size
+            ) {
+                Prefs.resetForumVisible(boardIds)
+                render()
+                chrome()
+            }
+        )
+        body.addView(
+            hint(
+                "首页板块列表里每个板块都可以单独显示或隐藏，名称按站点原样完整显示。\n" +
+                    "默认只显示 Discovery、Buy & Sell 交易服务区、Geek Talks · 奇客怪谈 三个板块，" +
+                    "其余板块默认隐藏；点下面任意一行即可切换，改完返回首页即时生效。\n" +
+                    "上排「恢复默认板块显示」点一下即回到只显示三个板块。板块清单跟随站点同步，新出现的板块也会列在这里。"
+            )
+        )
+        for ((group, list) in Forums.grouped()) {
+            body.addView(groupLabel(group))
+            for (forum in list) {
+                body.addView(boardRow(forum))
+            }
+        }
+
+        body.addView(sectionLabel("板块列表"))
+        body.addView(row("排序条", if (Prefs.threadListSortBar) "显示" else "隐藏") {
+            Prefs.threadListSortBar = !Prefs.threadListSortBar
+            render()
+            chrome()
+        })
+        body.addView(
+            hint(
+                "默认隐藏，板块帖子列表按站点默认顺序排（最新回复在前），与没有这个功能时完全一样。\n" +
+                    "打开后列表顶部出现一行排序条：点「发表时间 / 回复时间」换排序字段，" +
+                    "再点同一个按钮在正序、倒序之间来回切；正序会从最老的一页开始往前翻。\n" +
+                    "关掉排序条后列表立刻回到站点默认顺序，之前选的字段和方向仍记着，再打开还是原样。"
+            )
+        )
+
+        body.addView(sectionLabel("我的帖子"))
+        body.addView(row("排序条", if (Prefs.myThreadsSortBar) "显示" else "隐藏") {
+            Prefs.myThreadsSortBar = !Prefs.myThreadsSortBar
+            render()
+            chrome()
+        })
+        body.addView(
+            hint(
+                "「我的帖子」列表顶部的排序条，默认隐藏。\n" +
+                    "隐藏时列表按站点默认顺序排（发表时间，新的在前），与没有这个功能时完全一样。\n" +
+                    "打开后列表顶部出现一行：点「发表时间 / 回复时间」换排序字段，" +
+                    "再点同一个按钮在正序、倒序之间来回切。站点 my.php 不接受排序参数，" +
+                    "所以排序在本地做，翻页越多排得越准（越往前的页越老）。\n" +
+                    "关掉后列表立刻回到站点默认顺序，之前选的字段和方向仍记着，再打开还是原样。"
             )
         )
 
@@ -530,6 +593,64 @@ class SettingsPage(host: MainActivity) : ScrollPage(host) {
         val tv = Ui.text(host, text, Theme.smallSize - 1, Theme.muted, bold = true)
         tv.setPadding(dpD(2f), dpD(14f), 0, dpD(6f))
         return tv
+    }
+
+    /** 板块管理里的分组小标题（Discovery / 交易服务区 / 技术版区 / 生活与其他） */
+    private fun groupLabel(text: String): View {
+        val tv = Ui.text(host, text, Theme.smallSize - 1, Theme.muted)
+        tv.setPadding(dpD(2f), dpD(8f), 0, dpD(4f))
+        return tv
+    }
+
+    /**
+     * 板块管理的一行：左侧板块名完整显示（长名自动换行，不裁剪），右侧「显示 / 隐藏」。
+     * 点整行切换该板块在首页是否出现。
+     */
+    private fun boardRow(forum: Forum): View {
+        val holder = Ui.row(host)
+        holder.background = Ui.card(host, stroke = true, fill = false)
+        holder.setPadding(dpD(14f), dpD(8f), dpD(12f), dpD(8f))
+        holder.minimumHeight = Ui.rowHeight(host)
+
+        val col = Ui.column(host)
+        col.addView(Ui.text(host, forum.name, Theme.bodySize, Theme.body))
+        if (forum.desc.isNotBlank()) {
+            val sub = Ui.text(host, forum.desc, Theme.smallSize - 1, Theme.muted)
+            sub.setPadding(0, dpD(2f), 0, 0)
+            col.addView(sub)
+        }
+        holder.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val visible = Prefs.forumVisible(forum.fid)
+        holder.addView(
+            Ui.text(
+                host,
+                if (visible) "显示" else "隐藏",
+                Theme.smallSize + 0.5f,
+                if (visible) Theme.ink else Theme.muted,
+                bold = visible,
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            )
+        )
+        holder.isClickable = true
+        holder.setOnClickListener {
+            Prefs.toggleForumVisible(forum.fid)
+            render()
+            chrome()
+        }
+
+        val wrapper = LinearLayout(host)
+        wrapper.orientation = LinearLayout.VERTICAL
+        wrapper.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dpD(7f) }
+        wrapper.addView(
+            holder,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        return wrapper
     }
 
     private fun hint(text: String): View {

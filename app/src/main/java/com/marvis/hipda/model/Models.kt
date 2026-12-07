@@ -111,7 +111,15 @@ data class FeedItem(
     val forumName: String = "",
     val author: String = "",
     val time: String = "",
-    val info: String = ""
+    val info: String = "",
+    /** [time] 解析出的毫秒时间戳（列表里显示的那个时间，通常是最后回复时间），解析不出为 0 */
+    val lastAt: Long = 0L,
+    /**
+     * 站点列表里的原始顺序，从 0 开始、跨页连续。
+     * Discuz「我的帖子」固定按发表时间倒序给出，所以 seq 越小发表时间越新，
+     * 反排 seq 即发表时间正序。
+     */
+    val seq: Int = 0
 )
 
 data class FeedPage(

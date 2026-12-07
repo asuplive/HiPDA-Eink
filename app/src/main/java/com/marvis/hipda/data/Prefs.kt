@@ -2,6 +2,7 @@ package com.marvis.hipda.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.marvis.hipda.util.BoardFilter
 import com.marvis.hipda.util.ToolRow
 
 /**
@@ -99,6 +100,88 @@ object Prefs {
 
     /** 当前五个按钮的显隐快照，交给 ToolRow.visibleKeys 决定渲染哪些 */
     fun toolFlags(): Map<String, Boolean> = ToolRow.KEYS.associateWith { toolVisible(it) }
+
+    // ────────────────────────────────────────────────────────────────
+    // 板块管理：首页板块列表里每个板块可各自显示或隐藏
+    // 默认只显示 Discovery / Buy & Sell 交易服务区 / Geek Talks · 奇客怪谈
+    // ────────────────────────────────────────────────────────────────
+
+    /** 某个板块是否在首页显示，未设置过时用默认值（见 BoardFilter.defaultOf） */
+    fun forumVisible(fid: String): Boolean =
+        sp.getBoolean("forum_visible_" + fid, BoardFilter.defaultOf(fid))
+
+    fun setForumVisible(fid: String, value: Boolean) =
+        sp.edit().putBoolean("forum_visible_" + fid, value).apply()
+
+    /** 取反并保存，返回切换后的状态 */
+    fun toggleForumVisible(fid: String): Boolean {
+        val next = !forumVisible(fid)
+        setForumVisible(fid, next)
+        return next
+    }
+
+    /** 给定板块清单的显隐快照，交给 BoardFilter.visibleFids 过滤 */
+    fun forumFlags(fids: Collection<String>): Map<String, Boolean> =
+        fids.associateWith { forumVisible(it) }
+
+    /** 恢复默认：清掉这些板块的显隐记录，回到「只显示三个板块」 */
+    fun resetForumVisible(fids: Collection<String>) {
+        val editor = sp.edit()
+        for (fid in fids) editor.remove("forum_visible_" + fid)
+        editor.apply()
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // 「我的帖子」列表排序
+    //   sort：1 = 发表时间，2 = 回复时间
+    //   asc ：true = 正序（早的在前），false = 逆序（新的在前，即站点默认）
+    // 站点 my.php 不接受排序参数，排序在本地做，这个偏好只是记住用户上次选的排法。
+    // ────────────────────────────────────────────────────────────────
+
+    var myThreadsSort: Int
+        get() = sp.getInt("my_threads_sort", 1).coerceIn(1, 2)
+        set(value) = sp.edit().putInt("my_threads_sort", value.coerceIn(1, 2)).apply()
+
+    var myThreadsAsc: Boolean
+        get() = sp.getBoolean("my_threads_asc", false)
+        set(value) = sp.edit().putBoolean("my_threads_asc", value).apply()
+
+    /**
+     * 「我的帖子」列表顶部的排序条是否显示。
+     *
+     * 默认隐藏：列表就按站点 my.php 给的原始顺序（发表时间倒序）排，与没有这个功能时一致；
+     * 打开后顶部才出现「发表时间 / 回复时间 × 正序 / 倒序」那一行。
+     * 上面记下的字段与方向不受开关影响，关掉再打开还是上次的选择。
+     */
+    var myThreadsSortBar: Boolean
+        get() = sp.getBoolean("my_threads_sort_bar", false)
+        set(value) = sp.edit().putBoolean("my_threads_sort_bar", value).apply()
+
+    // ────────────────────────────────────────────────────────────────
+    // 版块帖子列表排序
+    //   sort：ThreadSort.PUBLISH_TIME(1) = 发表时间，LAST_POST_TIME(2) = 回复时间
+    //   asc ：true = 正序（早的在前），false = 倒序（新的在前，即站点默认）
+    // 字段交给站点 orderby 参数、方向由客户端按页序实现，这里只记住用户上次的选择。
+    // ────────────────────────────────────────────────────────────────
+
+    var threadListSort: Int
+        get() = sp.getInt("thread_list_sort", 2).coerceIn(1, 2)
+        set(value) = sp.edit().putInt("thread_list_sort", value.coerceIn(1, 2)).apply()
+
+    var threadListAsc: Boolean
+        get() = sp.getBoolean("thread_list_asc", false)
+        set(value) = sp.edit().putBoolean("thread_list_asc", value).apply()
+
+    /**
+     * 板块帖子列表顶部的排序条是否显示。
+     *
+     * 默认隐藏：列表完全按站点默认顺序（最新回复在前），与没有这个功能时一致；
+     * 打开后列表顶部才出现「发表时间 / 回复时间 × 正序 / 倒序」那一行。
+     * 上面记下的字段与方向不受开关影响，关掉再打开还是上次的选择。
+     */
+    var threadListSortBar: Boolean
+        get() = sp.getBoolean("thread_list_sort_bar", false)
+        set(value) = sp.edit().putBoolean("thread_list_sort_bar", value).apply()
 
     // ────────────────────────────────────────────────────────────────
     // 帖子设置：头像 / 帖子状态标注 / 作者资料（默认只有「帖子状态」开启）

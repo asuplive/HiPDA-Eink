@@ -10,6 +10,7 @@ import androidx.appcompat.app.AlertDialog
 import com.marvis.hipda.data.BlockStore
 import com.marvis.hipda.data.FeedCache
 import com.marvis.hipda.data.OfflineStore
+import com.marvis.hipda.data.Prefs
 import com.marvis.hipda.model.FeedItem
 import com.marvis.hipda.net.CfChallengeException
 import com.marvis.hipda.net.HiApi
@@ -20,6 +21,7 @@ import com.marvis.hipda.ui.Theme
 import com.marvis.hipda.ui.Ui
 import com.marvis.hipda.ui.dpD
 import com.marvis.hipda.util.Async
+import com.marvis.hipda.util.FeedSort
 import com.marvis.hipda.util.OfflineFetcher
 
 /**
@@ -42,7 +44,13 @@ class FeedListPage(
      * 传入缓存键（目前只有「我的收藏」用 FeedCache.FAVORITES）即开启本地缓存：
      * 进页面先秒出上次结果，同时后台刷新；刷新失败则继续显示缓存并标注时间。
      */
-    private val cacheKey: String? = null
+    private val cacheKey: String? = null,
+    /**
+     * 是否在列表顶部给出排序条（发表时间 / 回复时间 × 正序逆序）。
+     * 目前只有「我的帖子」用：站点 my.php 固定按发表时间倒序，不接受排序参数，
+     * 所以排序完全在本地做，翻页越多排得越准。
+     */
+    private val sortable: Boolean = false
 ) : ScrollPage(host) {
 
     private var page = startPage.coerceAtLeast(1)
@@ -62,16 +70,33 @@ class FeedListPage(
     /** 顶部「离线缓存」按钮：缓存进行中要实时改文字，所以留一个引用 */
     private var offlineBtn: TextView? = null
 
+    /** 排序字段：见 [FeedSort.PUBLISH_TIME] / [FeedSort.LAST_POST_TIME]，0 表示不排序 */
+    private var sortField = 0
+
+    /** false = 新的在前（站点默认），true = 早的在前 */
+    private var sortAsc = false
+
+    /** 排序条开关的快照：从设置页改完返回时靠它判断要不要重排 */
+    private var sortBarSnapshot = Prefs.myThreadsSortBar
+
+    /** 点过「载入全部页」后为 true：每页到货就自动接着抓下一页，抓齐再排 */
+    private var loadAllWanted = false
+
     override val title: String get() = pageTitle
 
     init {
+        if (sortable) {
+            sortField = Prefs.myThreadsSort
+            sortAsc = Prefs.myThreadsAsc
+        }
         if (cacheKey != null) {
             // 离线缓存任务跨页面存活：回到列表页时把当前进度接上
             OfflineFetcher.watch { st -> onOfflineState(st) }
         }
         val snap = if (cacheKey != null) FeedCache.load(cacheKey) else null
         if (snap != null && snap.items.isNotEmpty()) {
-            items.addAll(snap.items)
+            // 缓存里没存 seq，按缓存顺序补上，保证排序时有稳定的原始顺序
+            snap.items.forEachIndexed { i, it -> items.add(it.copy(seq = i)) }
             page = snap.page.coerceAtLeast(1)
             lastPage = snap.lastPage.coerceAtLeast(page)
             cacheAt = snap.at
@@ -108,7 +133,8 @@ class FeedListPage(
                         // 逐页追加时去重，避免翻页边界重复条目
                         val seen = items.map { it.tid + "/" + it.pid }.toHashSet()
                         for (it in result.items) {
-                            if (seen.add(it.tid + "/" + it.pid)) items.add(it)
+                            // seq 用当前累计条数：跨页连续，等价于站点原始顺序
+                            if (seen.add(it.tid + "/" + it.pid)) items.add(it.copy(seq = items.size))
                         }
                         // 实时数据到手：回写缓存（只缓存第一页整页结果，翻页不覆盖），并取消缓存标记
                         if (cacheKey != null) {
@@ -116,6 +142,12 @@ class FeedListPage(
                             cacheAt = 0L
                         }
                         render()
+                        // 「载入全部页」进行中：这页到货就接着抓下一页，抓齐再整体重排
+                        if (loadAllWanted && page < lastPage) {
+                            load(page + 1, append = true)
+                        } else {
+                            loadAllWanted = false
+                        }
                     },
                     onError = { t -> fail(t, append) }
                 )
@@ -161,7 +193,8 @@ class FeedListPage(
         val off = if (cacheKey != null) OfflineStore.stats() else null
         val metaLine = "共 " + items.size + " 条　·　第 " + page + " / " + lastPage + " 页" +
             (if (cacheAt > 0L) "　·　缓存 " + FeedCache.timeText(cacheAt) else "") +
-            (if (off != null && off.pages > 0) "　·　离线包 " + off.threads + " 篇 " + OfflineStore.sizeText(off.bytes) else "")
+            (if (off != null && off.pages > 0) "　·　离线包 " + off.threads + " 篇 " + OfflineStore.sizeText(off.bytes) else "") +
+            (if (sortBarEnabled()) "　·　按" + sortText() else "")
         if (cacheKey != null) {
             // 有缓存的列表多给一个显式「离线缓存」按钮：
             // 点一下把列表、全部收藏帖子的正文与图片都存到本地，出门前做完即可完全离线浏览
@@ -199,10 +232,16 @@ class FeedListPage(
             )
         }
 
+        if (sortBarEnabled()) {
+            body.addView(sortBar())
+            val hint = sortRangeHint()
+            if (hint != null) body.addView(hint)
+        }
+
         // 本地屏蔽：命中的条目不进列表，只留一行折叠提示，点一下可临时全部显示
         val visible = ArrayList<FeedItem>()
         var folded = 0
-        for (item in items) {
+        for (item in displayItems()) {
             val hit = BlockStore.hitThread(item.author, "", item.title, "", item.forumName)
             if (hit == null || showFolded) visible.add(item) else folded++
         }
@@ -265,6 +304,137 @@ class FeedListPage(
         }
         body.addView(tailView)
         chrome()
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    // 排序：发表时间 / 回复时间 × 正序逆序
+    //
+    // 站点 my.php 的 SQL 写死 ORDER BY dateline DESC，URL 上没有排序参数可传，
+    // 所以排序只能在本地做：
+    //   · 发表时间 → 直接用站点给出的原始顺序（[FeedItem.seq]），
+    //     因为它本身就是按 dateline 倒序排出来的，反排即正序；
+    //   · 回复时间 → 用列表时间文本解析出的时间戳（[FeedItem.lastAt]）。
+    // 站点一页 20 条，没载入的页不参与排序，所以要排得准得先「载入全部页」。
+    // ────────────────────────────────────────────────────────────────
+
+    private fun sortText(): String =
+        FeedSort.label(sortField) + (if (sortAsc) " 正序" else " 倒序")
+
+    private fun sortBar(): View {
+        val bar = Ui.row(host)
+        bar.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dpD(6f) }
+        val label = Ui.text(host, "排序", Theme.smallSize - 1, Theme.muted)
+        label.setPadding(dpD(2f), 0, dpD(6f), 0)
+        bar.addView(label)
+        bar.addView(sortChip("发表时间", FeedSort.PUBLISH_TIME))
+        bar.addView(sortChip("回复时间", FeedSort.LAST_POST_TIME))
+        return bar
+    }
+
+    /** 一个排序按钮：选中项反白并带 ↑/↓ 箭头，未选中项只有线框 */
+    private fun sortChip(label: String, field: Int): TextView {
+        val on = sortField == field
+        val arrow = if (!on) "" else if (sortAsc) " ↑" else " ↓"
+        val chip = Ui.text(
+            host,
+            label + arrow,
+            Theme.smallSize - 1,
+            if (on) Theme.badgeFg else Theme.body,
+            bold = on,
+            gravity = Gravity.CENTER
+        )
+        chip.setPadding(dpD(10f), dpD(4f), dpD(10f), dpD(4f))
+        chip.background = if (on) {
+            Ui.solid(host, Theme.badgeBg)
+        } else {
+            Ui.card(host, stroke = true, fill = false)
+        }
+        chip.isClickable = true
+        chip.setOnClickListener { onSortChip(field) }
+        chip.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dpD(6f) }
+        return chip
+    }
+
+    /** 点已选中的按钮就地翻转正逆序，点另一个按钮换字段并回到倒序；选择记进 Prefs */
+    private fun onSortChip(field: Int) {
+        if (sortField == field) {
+            sortAsc = !sortAsc
+        } else {
+            sortField = field
+            sortAsc = false
+        }
+        Prefs.myThreadsSort = sortField
+        Prefs.myThreadsAsc = sortAsc
+        render()
+    }
+
+    /** 还没载入全部页时给一行提示，点一下自动把剩下的页抓完再重排 */
+    private fun sortRangeHint(): View? {
+        if (page >= lastPage) return null
+        val text = if (loadAllWanted) {
+            "正在载入全部页 " + page + "/" + lastPage + "…"
+        } else {
+            "只排了已载入的 " + items.size + " 条，还有 " + (lastPage - page) + " 页 · 点此载入后重排"
+        }
+        val tv = Ui.text(
+            host,
+            text,
+            Theme.smallSize - 1,
+            if (loadAllWanted) Theme.muted else Theme.ink,
+            bold = !loadAllWanted
+        )
+        tv.setPadding(dpD(10f), dpD(6f), dpD(10f), dpD(6f))
+        tv.background = Ui.card(host, stroke = true, fill = false)
+        tv.isClickable = true
+        tv.setOnClickListener {
+            if (loading || loadAllWanted) return@setOnClickListener
+            if (page < lastPage) {
+                loadAllWanted = true
+                render()
+                load(page + 1, append = true)
+            }
+        }
+        tv.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dpD(8f) }
+        return tv
+    }
+
+    /** 排序条是否显示：「我的帖子」才支持，且受设置里「排序条」开关控制（默认隐藏） */
+    private fun sortBarEnabled(): Boolean = sortable && Prefs.myThreadsSortBar
+
+    /** 真正拿去渲染的顺序：不排序时原样返回；排序返回新列表，不改 items 本身 */
+    private fun displayItems(): List<FeedItem> {
+        if (!sortBarEnabled() || sortField == 0) return items
+        return FeedSort.apply(items, sortField, sortAsc)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // 页面还在栈里时不会重建：从设置页改完「排序条」开关返回，这里就地重排
+        post { syncSortBar() }
+    }
+
+    /**
+     * 排序条开关与快照不一致时重排一次：
+     * 打开 → 按记住的字段与方向排；关掉 → 回站点给的原始顺序（发表时间倒序）。
+     * 「我的帖子」的排序完全在本地做，不需要重新请求站点，重渲染即可。
+     */
+    private fun syncSortBar() {
+        if (!sortable) return
+        if (host.isFinishing || host.isDestroyed) return
+        if (Prefs.myThreadsSortBar == sortBarSnapshot) return
+        sortBarSnapshot = Prefs.myThreadsSortBar
+        render()
+    }
+
+    /** 离开列表页就停掉「载入全部页」，避免用户已经走了还在后台连抓 */
+    override fun onLeave() {
+        loadAllWanted = false
     }
 
     /**
@@ -424,9 +594,15 @@ class FeedListPage(
     }
 
     companion object {
+        /**
+         * 「我的帖子」：带排序条。
+         * 站点 my.php 这页固定按发表时间倒序、URL 上没有排序参数，
+         * 所以「发表时间」直接用站点原始顺序，「回复时间」用时间文本解析后本地排。
+         */
         fun myThreads(host: MainActivity) = FeedListPage(
             host, "我的帖子", { p -> HiUrls.page(HiUrls.myThreadsUrl, p) },
-            emptyHint = "你还没有发过帖子。"
+            emptyHint = "你还没有发过帖子。",
+            sortable = true
         )
 
         fun myReplies(host: MainActivity) = FeedListPage(

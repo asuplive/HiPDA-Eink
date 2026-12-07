@@ -11,6 +11,7 @@ import com.marvis.hipda.model.PostItem
 import com.marvis.hipda.model.PostPage
 import com.marvis.hipda.model.ThreadItem
 import com.marvis.hipda.model.ThreadPage
+import com.marvis.hipda.util.SiteTime
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -293,7 +294,19 @@ object HiParser {
                     ?: tr.select("td.lastpost").text()?.trim().orEmpty()
                 val info = tr.select("td.nums").firstOrNull()?.text()?.trim().orEmpty()
                 val pid = Regex("[?&]pid=(\\d+)").find(href)?.groupValues?.get(1).orEmpty()
-                items.add(FeedItem(tid = tid, pid = pid, title = title, forumName = forum, author = author, time = time, info = info))
+                items.add(
+                    FeedItem(
+                        tid = tid,
+                        pid = pid,
+                        title = title,
+                        forumName = forum,
+                        author = author,
+                        time = time,
+                        info = info,
+                        // 站点只给显示文本，这里顺手换成时间戳，供列表按回复时间排序
+                        lastAt = SiteTime.parse(time)
+                    )
+                )
             }
         }
         val emptyHint = if (items.isEmpty()) {
@@ -698,7 +711,10 @@ object HiParser {
                 notice = locked?.text()?.trim() ?: "找不到帖子内容，可能已被屏蔽"
                 blocks = emptyList()
             } else {
-                blocks = parseBlocks(contentEl)
+                val merged = parseBlocks(contentEl).toMutableList()
+                // 附件列表区（div.postattachlist）在正文单元格之外，见 parseAttachList()
+                merged += parseAttachList(postEl, contentEl)
+                blocks = merged
             }
 
             // 楼层左侧作者区（td.postauthor）：UID / 帖子数 / 积分 / 注册时间的排版在各模板里
@@ -795,6 +811,8 @@ object HiParser {
                     sb.append(node.text().replace('\u00a0', ' '))
                 }
                 is Element -> {
+                    // 隐藏浮层直接整块跳过，见 isInvisible() 的说明
+                    if (isInvisible(node)) return
                     val tag = node.tagName().lowercase()
                     when {
                         tag == "br" -> sb.append('\n')
@@ -810,7 +828,8 @@ object HiParser {
                             val text = node.text().trim()
                             if (text.isNotBlank()) out.add(Block.Quote(text))
                         }
-                        node.hasClass("attach") || node.hasClass("attachments") -> {
+                        node.hasClass("attach") || node.hasClass("attachments") ||
+                            node.hasClass("attachlist") || node.hasClass("tattl") -> {
                             // 附件的真实结构（Discuz 7.2）：
                             //   <a class="attach" href="attachment.php?aid=xxxx"> <img src="images/default/attachimg.gif"> <img src="xxx.jpg.thumb.jpg"> <img src="xxx.jpg"> 文件名 (1.15 MB, 下载次数: N) </a>
                             // 旧代码在这一分支直接输出 "[附件] 文本" 且不递归子节点，正文里的图片被整块丢掉，
@@ -819,6 +838,16 @@ object HiParser {
                             flush()
                             if (imgs.isNotEmpty()) {
                                 for (u in imgs) out.add(Block.Image(u))
+                                // 同一个附件容器里可能既有预览图、又挂着 zip/apk 这类实文件链接
+                                // （div.attachments 常见）：图照出，实文件链接补成下载行，否则又一次「看得见下不了」
+                                // 判据：链接不是「地址就能看出是图片」的，且节点内也没有可解析的预览图，
+                                // 那它就是 zip/apk/pdf 这类实文件（Discuz 的实文件链接同样是 attachment.php?aid=xxx，
+                                // 光看 href 分不出来，只能靠「有没有预览图」区分图片附件和文件附件）
+                                val loose = node.select("a[href]").toList()
+                                    .filter { isAttachmentHref(it.attr("href")) }
+                                    .filter { attachmentImageUrl(it.attr("href")) == null }
+                                    .filter { a -> a.select("img").mapNotNull { imageSrc(it) }.isEmpty() }
+                                for (a in loose) emitAttachment(out, a)
                             } else {
                                 // 非图片附件：旧实现只留下一行「[附件] 文件名」，
                                 // attachment.php?aid=xxx 的直链被整块丢掉 → 看得见、点不动。
@@ -837,22 +866,42 @@ object HiParser {
                         }
                         tag == "a" -> {
                             // 站点把图片附件包在 <a class="zoom" href="attachment.php?aid=..."><img src="*.thumb.jpg"></a> 里，
-                            // 旧实现在 a 上直接取文本、不递归子节点，图片被整块吞掉。含 img 的链接先走子节点收图。
-                            if (node.select("img").isNotEmpty()) {
-                                for (child in node.childNodes()) walk(child)
+                            // 旧实现在 a 上直接取文本、不递归子节点，图片被整块吞掉。
+                            val href = node.attr("href")
+                            val text = node.text().trim()
+                            // 判据必须是「有没有能用的图片地址」，绝不能是「有没有 <img> 元素」。
+                            // Discuz 的非图片附件长这样：
+                            //   <a href="attachment.php?aid=777123"><img src="images/attachicons/binary.gif"> xxx.zip (1.2 MB, 下载次数: 5)</a>
+                            // 其中的 binary.gif / attachimg.gif 只是装饰图标，会被 imageSrc() 过滤成 null。
+                            // 旧代码只看到「节点里有 img」就无条件递归收图，图标被过滤掉、附件直链又没有人接手，
+                            // 正文就只剩一行纯文本文件名 —— 附件看得见、却没有下载按钮。
+                            val imgs = if (isAttachmentHref(href)) {
+                                node.select("img").mapNotNull { imageSrc(it) }.distinct()
                             } else {
-                                val href = node.attr("href")
-                                val text = node.text().trim()
-                                if (isAttachmentHref(href) && attachmentImageUrl(href) == null) {
-                                    // 没带 class="attach" 的裸附件链接（部分模板如此）：同样要给下载入口
+                                emptyList()
+                            }
+                            if (imgs.isNotEmpty()) {
+                                // 真图片附件（缩略图能解析出地址）：照旧进子节点收图
+                                val mark = sb.length
+                                for (child in node.childNodes()) walk(child)
+                                if (isAttachmentHref(href) && fileNameOf(href).isNotBlank()) {
+                                    // 子节点里是预览图、链接本身却指向 zip/apk 这类实文件：图之外补一行下载入口。
+                                    // 这段节点文字（文件名 + 大小）会被附件行整条吸收，先丢掉，免得正文里再重复一行
+                                    if (sb.length > mark) sb.setLength(mark)
                                     flush()
                                     emitAttachment(out, node)
-                                } else if (href.startsWith("http") && text.startsWith("http")) {
-                                    flush()
-                                    out.add(Block.Link(text, href))
-                                } else if (text.isNotBlank()) {
-                                    sb.append(text)
                                 }
+                            } else if (isAttachmentHref(href)) {
+                                // 附件直链 + 节点内没有可用图片 → 一律产出下载行
+                                flush()
+                                emitAttachment(out, node)
+                            } else if (node.select("img").isNotEmpty()) {
+                                for (child in node.childNodes()) walk(child)
+                            } else if (href.startsWith("http") && text.startsWith("http")) {
+                                flush()
+                                out.add(Block.Link(text, href))
+                            } else if (text.isNotBlank()) {
+                                sb.append(text)
                             }
                         }
                         else -> {
@@ -868,6 +917,60 @@ object HiParser {
 
         for (n in root.childNodes()) walk(n)
         flush()
+        return out
+    }
+
+    /**
+     * 隐藏元素判定。
+     *
+     * 站点把「图片附件的下载入口」和「附件悬停信息」放在不可见的浮层里：
+     *   <span style="position: absolute; display: none" id="attach_6184048">…attachimg.gif…</span>
+     *   <div class="t_attach" id="aimg_6184048_menu" style="position: absolute; display: none">
+     *     <a href="attachment.php?aid=…&nothumb=yes" title="Hi.jpg"><strong>下载</strong></a> (6.6 MB)
+     *   </div>
+     * 图片本身在正文里已经正常显示，浮层里那条 attachment.php 链接一旦被当成附件解析，
+     * 就会在图片下面凭空多出一条「下载」按钮 —— 用户看到的正是「图已经显示了，怎么还有一个下载按钮」。
+     * 所以隐藏元素（display:none / visibility:hidden）和附件浮层一律不参与正文解析。
+     */
+    private fun isInvisible(el: Element): Boolean {
+        if (el.hasClass("t_attach") || el.hasClass("attach_popup")) return true
+        val style = el.attr("style").lowercase().replace(" ", "")
+        return style.contains("display:none") || style.contains("visibility:hidden")
+    }
+
+    /**
+     * 附件列表区（div.postattachlist）解析。
+     *
+     * Discuz 7.2 的附件不在正文单元格里，而是摆在同一楼层、紧挨着正文的独立容器中：
+     *   <div class="t_msgfontfix">
+     *     <table><tr><td class="t_msgfont" id="postmessage_75001043">正文…</td></tr></table>
+     *     <div class="postattachlist">
+     *       <dl class="t_attachlist">
+     *         <dt><img src="images/attachicons/zip.gif"></dt>
+     *         <dd><p class="attachname"><a href="attachment.php?aid=…" id="aid6183936">xxx.zip</a> (4.1 MB)</p></dd>
+     *       </dl>
+     *     </div>
+     *   </div>
+     * 旧实现只解析 td.t_msgfont，这一整块被丢掉 —— 于是「帖子里明明有 ZIP 附件，客户端一个都看不到」。
+     *
+     * 已经作为图片显示在正文里的图片附件（正文里留有 img#aimg_<aid>）不再补下载行，
+     * 保持「图片附件只当图看、不加下载按钮」的约定。
+     */
+    private fun parseAttachList(postEl: Element, contentEl: Element): List<Block> {
+        val roots = postEl.select("td.postcontent div.postattachlist").toList()
+            .filter { root -> root.parents().none { it === contentEl } }
+        if (roots.isEmpty()) return emptyList()
+        val out = mutableListOf<Block>()
+        for (root in roots) {
+            for (a in root.select("a[href]").toList()) {
+                val href = a.attr("href")
+                if (!isAttachmentHref(href)) continue
+                val id = a.id()
+                val aid = if (id.startsWith("aid")) id.removePrefix("aid") else ""
+                if (aid.isNotBlank() && postEl.select("#aimg_$aid").isNotEmpty()) continue
+                emitAttachment(out, a)
+            }
+        }
         return out
     }
 
@@ -953,7 +1056,8 @@ object HiParser {
         val lower = href.lowercase()
         return lower.contains("attachment.php") ||
             lower.contains("mod=attachment") ||
-            lower.contains("/attachments/")
+            lower.contains("/attachments/") ||
+            lower.startsWith("attachments/")
     }
 
     /**
@@ -971,7 +1075,24 @@ object HiParser {
             return
         }
         val url = if (href.isBlank()) "" else HiHttp.absolute(href)
-        val (name, size) = attachmentNameAndSize(node.text(), href)
+        val pair = attachmentNameAndSize(node.text(), href)
+        val name = pair.first
+        var size = pair.second
+        if (size.isBlank()) {
+            // Discuz 的 dl.tattl 模板把「文件名」放 dt、把「大小 / 下载次数」放 dd，
+            // 单独一个 <a> 上取不到括号内容，往上找一层父节点补齐信息行；
+            // 限制长度，避免把整段正文里的括号当成附件信息抓进来
+            val scopes = listOfNotNull(node.parent(), node.parent()?.parent())
+            for (scope in scopes) {
+                val around = scope.text()
+                if (around.isBlank() || around.length > 120) continue
+                val paren = Regex("\\(([^)]{0,60})\\)").find(around) ?: continue
+                size = paren.groupValues[1]
+                    .split(',', '，', ';', '；').map { it.trim() }.filter { it.isNotBlank() }
+                    .joinToString(" · ")
+                break
+            }
+        }
         if (url.isNotBlank()) {
             out.add(Block.Attachment(name = name, url = url, size = size))
         } else if (name.isNotBlank()) {
